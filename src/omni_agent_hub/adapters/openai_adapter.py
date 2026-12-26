@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+import json
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -115,6 +117,7 @@ class OpenAIAPIAdapter(BaseAdapter):
         timeout: Optional[int] = None,
         model: Optional[str] = None,
         thread_id: Optional[str] = None,
+        on_chunk: Optional[Any] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         if not transport.base_url:
             raise AdapterError("OpenAI-compatible transport missing base_url.", recoverable=True)
@@ -153,6 +156,62 @@ class OpenAIAPIAdapter(BaseAdapter):
 
         effective_timeout = float(timeout if timeout is not None else transport.timeout_seconds)
 
+        if on_chunk is not None:
+            stream_payload = {**payload, "stream": True}
+            chunks: List[str] = []
+            finish_reason: Optional[str] = None
+            streamed_model = resolved_model
+            try:
+                async with httpx.AsyncClient(timeout=effective_timeout) as client:
+                    async with client.stream("POST", url, headers=headers, json=stream_payload) as resp:
+                        if resp.status_code >= 400:
+                            err_text = (await resp.aread()).decode("utf-8", errors="replace")
+                            raise AdapterError(f"API HTTP {resp.status_code}: {err_text[:500]}", recoverable=True)
+                        async for raw_line in resp.aiter_lines():
+                            line = raw_line.strip()
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                evt = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            if evt.get("model"):
+                                streamed_model = str(evt["model"])
+                            choices = evt.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = choices[0].get("delta") or {}
+                            piece = delta.get("content") or delta.get("reasoning_content") or ""
+                            if piece:
+                                chunks.append(str(piece))
+                                try:
+                                    res = on_chunk(str(piece))
+                                    if inspect.isawaitable(res):
+                                        await res
+                                except Exception:
+                                    pass
+                            if choices[0].get("finish_reason"):
+                                finish_reason = choices[0].get("finish_reason")
+            except AdapterError:
+                raise
+            except httpx.TimeoutException as exc:
+                raise AdapterError(
+                    f"API stream to {url} timed out after {int(effective_timeout)}s.",
+                    recoverable=True,
+                ) from exc
+            except Exception as exc:  # noqa: BLE001
+                raise AdapterError(f"API stream failed: {exc}", recoverable=True) from exc
+
+            return "".join(chunks).strip(), {
+                "model": streamed_model,
+                "base_url": transport.base_url,
+                "streamed": True,
+                "finish_reason": finish_reason,
+            }
+
         try:
             async with httpx.AsyncClient(timeout=effective_timeout) as client:
                 resp = await client.post(url, headers=headers, json=payload)
@@ -190,7 +249,7 @@ class OpenAIAPIAdapter(BaseAdapter):
         output = str(content).strip()
 
         metadata: Dict[str, Any] = {
-            "model": data.get("model", model),
+            "model": data.get("model", resolved_model),
             "base_url": transport.base_url,
             "usage": data.get("usage") or {},
             "finish_reason": choices[0].get("finish_reason"),

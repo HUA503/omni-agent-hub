@@ -179,8 +179,14 @@ async def run_subprocess_capture(
     stdin_text: Optional[str] = None,
     cwd: Optional[str] = None,
     timeout: float = 15.0,
+    on_chunk: Optional[Any] = None,
 ) -> Tuple[int, str, str]:
-    """Run a subprocess asynchronously and return ``(returncode, stdout, stderr)``."""
+    """Run a subprocess asynchronously and return ``(returncode, stdout, stderr)``.
+
+    When ``on_chunk`` is provided, streams stdout lines in real time while still capturing full output.
+    """
+    import inspect as _inspect
+
     argv = build_exec_argv(executable, args)
     env = os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")
@@ -196,9 +202,66 @@ async def run_subprocess_capture(
     )
 
     input_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
+    if on_chunk is None:
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(input=input_bytes),
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await proc.wait()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+
+        stdout = strip_ansi(stdout_b.decode("utf-8", errors="replace")).strip()
+        stderr = strip_ansi(stderr_b.decode("utf-8", errors="replace")).strip()
+        return proc.returncode or 0, stdout, stderr
+
+    # Streaming mode: write stdin then read stdout/stderr concurrently
+    if input_bytes is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(input_bytes)
+            await proc.stdin.drain()
+            proc.stdin.close()
+        except Exception:
+            pass
+
+    stdout_lines: List[str] = []
+    stderr_lines: List[str] = []
+
+    async def _pump_stdout() -> None:
+        assert proc.stdout is not None
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            text = strip_ansi(raw.decode("utf-8", errors="replace"))
+            stdout_lines.append(text)
+            if text.strip():
+                try:
+                    res = on_chunk(text)
+                    if _inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    pass
+
+    async def _pump_stderr() -> None:
+        assert proc.stderr is not None
+        while True:
+            raw = await proc.stderr.readline()
+            if not raw:
+                break
+            stderr_lines.append(strip_ansi(raw.decode("utf-8", errors="replace")))
+
     try:
-        stdout_b, stderr_b = await asyncio.wait_for(
-            proc.communicate(input=input_bytes),
+        await asyncio.wait_for(
+            asyncio.gather(_pump_stdout(), _pump_stderr(), proc.wait()),
             timeout=timeout,
         )
     except asyncio.TimeoutError:
@@ -212,9 +275,7 @@ async def run_subprocess_capture(
             pass
         raise
 
-    stdout = strip_ansi(stdout_b.decode("utf-8", errors="replace")).strip()
-    stderr = strip_ansi(stderr_b.decode("utf-8", errors="replace")).strip()
-    return proc.returncode or 0, stdout, stderr
+    return proc.returncode or 0, "".join(stdout_lines).strip(), "".join(stderr_lines).strip()
 
 
 class CLIAdapter(BaseAdapter):
@@ -315,6 +376,7 @@ class CLIAdapter(BaseAdapter):
         timeout: Optional[int] = None,
         model: Optional[str] = None,
         thread_id: Optional[str] = None,
+        on_chunk: Optional[Any] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         exe = resolve_executable(transport.command, transport.fallback_commands)
         if not exe:
@@ -402,6 +464,7 @@ class CLIAdapter(BaseAdapter):
                 stdin_text=stdin_text,
                 cwd=cwd,
                 timeout=effective_timeout,
+                on_chunk=on_chunk,
             )
         except asyncio.TimeoutError as exc:
             if temp_output_path and temp_output_path.exists():

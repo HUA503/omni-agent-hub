@@ -159,6 +159,7 @@ class AdapterExecutor:
         allow_fallback: bool = True,
         model: Optional[str] = None,
         thread_id: Optional[str] = None,
+        on_chunk: Optional[Any] = None,
     ) -> AgentRunResult:
         """Execute a prompt against an agent, automatically falling back across transports."""
         started = time.perf_counter()
@@ -197,6 +198,8 @@ class AdapterExecutor:
                     extra_kwargs["model"] = model
                 if "thread_id" in sig.parameters:
                     extra_kwargs["thread_id"] = thread_id
+                if "on_chunk" in sig.parameters:
+                    extra_kwargs["on_chunk"] = on_chunk
 
                 output, raw_meta = await adapter.invoke(
                     spec=spec,

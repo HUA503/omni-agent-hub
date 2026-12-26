@@ -598,3 +598,84 @@ Write-Output ("OMNI_UIA_JSON:" + $result)
             if t.kind == TransportKind.OPENAI_API and t.api_key_env:
                 return f"或配置环境变量 {t.api_key_env} 启用稳定的 API 模式。"
         return "或配置对应的 CLI / API 模式以获得完整无头响应。"
+
+
+async def focus_or_launch_desktop_app(
+    spec: AgentSpec,
+    transport: TransportConfig,
+) -> Dict[str, Any]:
+    """Bring a running desktop agent window to foreground (Win32 SetForegroundWindow) or launch it."""
+    if sys.platform != "win32":
+        return {"ok": False, "message": "Desktop focus is only supported on Windows."}
+
+    exe_path = _discover_desktop_exe(transport, spec)
+    running = await _find_running_window(transport.app_name, transport.window_title_pattern)
+    launched = False
+
+    if not running and exe_path and Path(exe_path).is_file():
+        launch_args = list(transport.extra.get("launch_args", []))
+        running = await _launch_desktop_app(
+            exe_path,
+            launch_args,
+            transport.app_name,
+            transport.window_title_pattern,
+            wait_seconds=10.0,
+        )
+        launched = True
+
+    if not running:
+        return {
+            "ok": False,
+            "exe_path": exe_path,
+            "message": f"未找到运行中的 {transport.app_name or spec.name} 窗口，且未能自动启动。",
+        }
+
+    ps_focus = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class Win32Focus {
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+}
+"@
+$appName = $env:OMNI_UIA_APP
+$pattern = $env:OMNI_UIA_PATTERN
+$procs = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 }
+foreach ($p in $procs) {
+    $title = [string]$p.MainWindowTitle
+    $name = [string]$p.ProcessName
+    if (($pattern -and $title -match $pattern) -or ($appName -and $name -ieq $appName)) {
+        [Win32Focus]::ShowWindow($p.MainWindowHandle, 9) | Out-Null
+        [Win32Focus]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+        Write-Output "$name|$title"
+        exit 0
+    }
+}
+"""
+    env = os.environ.copy()
+    env["OMNI_UIA_APP"] = transport.app_name or ""
+    env["OMNI_UIA_PATTERN"] = transport.window_title_pattern or ""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            ps_focus,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=5.0)
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "window": running,
+        "exe_path": exe_path,
+        "launched": launched,
+        "message": f"已{'启动并' if launched else ''}置顶窗口：{running}",
+    }

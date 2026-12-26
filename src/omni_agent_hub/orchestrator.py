@@ -391,6 +391,18 @@ class Orchestrator:
             },
         )
 
+        async def _on_chunk(piece: str) -> None:
+            await self._emit(
+                on_event,
+                {
+                    "type": "subtask_chunk",
+                    "task_id": task_id,
+                    "subtask_id": subtask.id,
+                    "agent_id": spec.id,
+                    "chunk": piece,
+                },
+            )
+
         primary_result = await self._invoke_agent(
             spec_id=spec.id,
             prompt=effective_prompt,
@@ -399,6 +411,7 @@ class Orchestrator:
             subtask_id=subtask.id,
             model=request.agent_models.get(spec.id),
             thread_id=thread_id,
+            on_chunk=_on_chunk if on_event is not None else None,
         )
 
         if primary_result.success or not request.allow_fallback:
@@ -496,6 +509,7 @@ class Orchestrator:
         subtask_id: Optional[str],
         model: Optional[str] = None,
         thread_id: Optional[str] = None,
+        on_chunk: Optional[Any] = None,
     ) -> AgentRunResult:
         spec = self.registry.get(spec_id)
         if spec is None:
@@ -513,6 +527,8 @@ class Orchestrator:
                 extra["model"] = model
             if "thread_id" in sig.parameters:
                 extra["thread_id"] = thread_id
+            if "on_chunk" in sig.parameters:
+                extra["on_chunk"] = on_chunk
             return await self.executor.run_agent(
                 spec=spec,
                 prompt=prompt,

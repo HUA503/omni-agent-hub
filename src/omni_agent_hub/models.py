@@ -253,3 +253,31 @@ class DesktopBindRequest(BaseModel):
     capabilities: List[str] = Field(default_factory=list)
     keywords: List[str] = Field(default_factory=list)
 
+
+class WorkflowTemplate(BaseModel):
+    """Reusable multi-agent workflow / prompt preset."""
+
+    template_id: str
+    name: str
+    description: str = ""
+    mode: ExecutionMode = ExecutionMode.AUTO
+    prompt: str
+    target_agents: List[str] = Field(default_factory=list)
+    commander_agent: Optional[str] = None
+    commander_synthesize: bool = True
+    agent_models: Dict[str, str] = Field(default_factory=dict)
+    is_builtin: bool = False
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class WorkflowTemplateCreateRequest(BaseModel):
+    name: str
+    description: str = ""
+    mode: ExecutionMode = ExecutionMode.AUTO
+    prompt: str
+    target_agents: List[str] = Field(default_factory=list)
+    commander_agent: Optional[str] = None
+    commander_synthesize: bool = True
+    agent_models: Dict[str, str] = Field(default_factory=dict)
+
+

@@ -1251,6 +1251,12 @@
           </div>
         </div>
         <div class="topbar-right">
+          <button class="btn" onclick="openTemplatesModal()" title="常用多 Agent 工作流与指令模板">
+            工作流模板
+          </button>
+          <button class="btn" onclick="openPalette()" title="打开全局命令面板 (Ctrl+K)">
+            <span class="mono" style="font-size:11px;color:var(--text-muted);">Ctrl+K</span>
+          </button>
           <button class="btn cwd-pill" id="btnCwd" onclick="openDirModal()" title="选择本地工作目录">
             <svg class="ico" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
             <span id="cwdLabel">默认目录</span>
@@ -1282,6 +1288,7 @@
           <div class="composer-toolbar">
             <div class="composer-opts">
               <button class="btn btn-sm" onclick="triggerMentionButton()" title="插入 @点名">@ 点名</button>
+              <button class="btn btn-sm" onclick="saveCurrentAsTemplate()" title="将当前模式、成员与指令存为模板">存为模板</button>
               <label class="check-label" title="将本会话最近 3 轮对话作为上下文传递给后续 Agent">
                 <input type="checkbox" id="chkContext" checked />
                 携带会话上下文
@@ -1487,6 +1494,31 @@
       <div class="modal-foot">
         <button class="btn" onclick="closeModal('desktopModal')">关闭</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Workflow Templates Modal -->
+  <div class="modal-backdrop" id="templatesModal" onclick="if(event.target===this) closeModal('templatesModal')">
+    <div class="modal" style="max-width:680px;">
+      <div class="modal-head">
+        <div class="modal-title">多 Agent 工作流模板库</div>
+        <button class="btn btn-ghost btn-icon" onclick="closeModal('templatesModal')">✕</button>
+      </div>
+      <div class="modal-body" id="templatesList" style="max-height:440px;overflow-y:auto;"></div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeModal('templatesModal')">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Ctrl+K Command Palette -->
+  <div class="modal-backdrop" id="paletteModal" onclick="if(event.target===this) closeModal('paletteModal')" style="align-items:flex-start;padding-top:11vh;">
+    <div class="modal" style="max-width:560px;">
+      <div style="padding:12px 14px;border-bottom:1px solid var(--border-hairline);display:flex;align-items:center;gap:8px;">
+        <input id="paletteInput" placeholder="输入命令、Agent 名称、会话名或模式..." style="flex:1;border:none;background:transparent;color:var(--text-primary);font-size:14px;outline:none;font-family:inherit;" oninput="renderPaletteItems()" />
+        <span class="tag mono">ESC</span>
+      </div>
+      <div id="paletteList" style="max-height:340px;overflow-y:auto;padding:6px;"></div>
     </div>
   </div>
 
@@ -1928,6 +1960,7 @@
           ${health.version ? `<div style="font-size:11.5px;color:var(--text-muted);margin-bottom:10px;" class="mono">版本: ${esc(health.version)}</div>` : ""}
           <div style="display:flex;flex-wrap:wrap;gap:6px;">
             <button class="btn btn-sm btn-primary" onclick="probeSingleAgent('${esc(agent.id)}')">单独探测</button>
+            ${hasDesktop ? `<button class="btn btn-sm" onclick="focusDesktopAgent('${esc(agent.id)}')" title="置顶或启动该桌面软件窗口">唤起窗口</button>` : ""}
             <button class="btn btn-sm" onclick="insertMention('${esc(agent.id)}')">@ 点名调用</button>
             <button class="btn btn-sm" onclick="openAgentModal('${esc(agent.id)}')">编辑配置</button>
           </div>
@@ -2460,6 +2493,22 @@
 
       const cardsHtml = results.map((r, idx) => buildResultCardHtml(dispatch.task_id, r, idx, subtasks)).join("");
 
+      const synthMenuId = `synth_${dispatch.task_id}`;
+      const synthTargets = state.agents.filter(a => a.enabled).slice(0, 6);
+      const synthBtnHtml = results.length >= 2 ? `
+        <div class="handoff-wrap">
+          <button class="btn btn-sm btn-primary" onclick="toggleHandoffMenu('${synthMenuId}')">汇总对比全部结果 ▾</button>
+          <div class="handoff-menu" id="${synthMenuId}" style="bottom:auto;top:calc(100% + 6px);right:0;left:auto;">
+            ${synthTargets.map(ag => `
+              <button class="handoff-opt" onclick="synthesizeTurnResults('${esc(dispatch.task_id)}', '${esc(ag.id)}', '${synthMenuId}')">
+                <span>请 ${esc(ag.name)} 汇总</span>
+                <span class="mono" style="font-size:11px;color:var(--text-muted);">@${esc(ag.id)}</span>
+              </button>
+            `).join("")}
+          </div>
+        </div>
+      ` : "";
+
       turn.innerHTML = `
         <div class="user-msg">
           <div class="user-msg-meta">
@@ -2477,7 +2526,10 @@
               <span>路由与执行拓扑</span>
               <span class="tag">${esc(route.router_type || "heuristic")}</span>
             </div>
-            <span class="tag ${dispatch.success ? "tag-ready" : "tag-fault"}">${dispatch.success ? "已完成" : "存在失败"}</span>
+            <div style="display:flex;align-items:center;gap:8px;">
+              ${synthBtnHtml}
+              <span class="tag ${dispatch.success ? "tag-ready" : "tag-fault"}">${dispatch.success ? "已完成" : "存在失败"}</span>
+            </div>
           </div>
           ${route.reasoning ? `<div class="dag-reason">${esc(route.reasoning)}</div>` : ""}
           <div class="dag-nodes">${dagNodesHtml}</div>
@@ -2777,6 +2829,24 @@
                 if (c1) c1.textContent = sec;
                 if (c2) c2.textContent = sec;
               }, 200);
+            } else if (evt.type === "subtask_chunk") {
+              const sid = evt.subtask_id;
+              const card = liveTurn.querySelector(`#liveCard_${sid}`);
+              if (card) {
+                let pre = card.querySelector(".live-stream-pre");
+                if (!pre) {
+                  const bodyEl = card.querySelector(".result-body");
+                  if (bodyEl) {
+                    bodyEl.innerHTML = `<pre class="live-stream-pre mono" style="white-space:pre-wrap;word-break:break-word;font-size:12.5px;line-height:1.55;margin:0;max-height:360px;overflow-y:auto;"></pre>`;
+                    pre = bodyEl.querySelector(".live-stream-pre");
+                  }
+                }
+                if (pre) {
+                  pre.textContent += (evt.chunk || "");
+                  pre.scrollTop = pre.scrollHeight;
+                  feed.scrollTop = feed.scrollHeight;
+                }
+              }
             } else if (evt.type === "subtask_fallback") {
               const sid = evt.subtask_id;
               const card = liveTurn.querySelector(`#liveCard_${sid}`);
@@ -3239,6 +3309,182 @@
       closeModal("dirModal");
       toast("已恢复默认目录");
     }
+
+    async function focusDesktopAgent(agentId) {
+      toast(`正在唤起 @${agentId} 桌面窗口...`);
+      const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/focus`, { method: "POST" });
+      if (res.ok) {
+        const data = await res.json();
+        toast(data.message || "已唤起桌面窗口");
+      } else {
+        toast("唤起失败: " + (await res.text()));
+      }
+    }
+
+    function synthesizeTurnResults(taskId, judgeAgentId, menuId) {
+      const el = document.getElementById(menuId);
+      if (el) el.classList.remove("open");
+      const d = state.dispatches.find(x => x.task_id === taskId);
+      if (!d) return;
+      const blocks = (d.results || []).map(r => {
+        const body = (r.success ? r.output : `[失败: ${r.error}]`) || "";
+        return `### ${r.agent_name || r.agent_id} (@${r.agent_id})\n${body.slice(0, 3000)}`;
+      }).join("\n\n");
+      const ta = document.getElementById("promptInput");
+      ta.value = `@${judgeAgentId} 以下是多位 Agent 针对任务「${d.prompt}」的各自回复，请横向对比优缺点，去粗取精，整合出一份最优的最终答案：\n\n${blocks}`;
+      setMode("direct");
+      autoResizeTextarea();
+      handleSendOrCancel();
+    }
+
+    // --- Workflow Templates ---
+    async function openTemplatesModal() {
+      openModal("templatesModal");
+      const list = document.getElementById("templatesList");
+      list.innerHTML = `<div style="color:var(--text-muted);font-size:12.5px;">加载模板库...</div>`;
+      const res = await fetch("/api/templates");
+      if (!res.ok) {
+        list.innerHTML = `<div class="error-banner">加载失败</div>`;
+        return;
+      }
+      const items = await res.json();
+      window._templatesCache = items;
+      list.innerHTML = items.map((t, idx) => `
+        <div style="border:1px solid var(--border-hairline);border-radius:8px;padding:12px;background:var(--bg-surface);margin-bottom:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;">
+            <div style="display:flex;align-items:center;gap:7px;">
+              <strong style="font-size:13.5px;">${esc(t.name)}</strong>
+              <span class="tag tag-accent">${esc(t.mode)}</span>
+              ${t.is_builtin ? `<span class="tag">内置</span>` : `<span class="tag tag-ready">自定义</span>`}
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button class="btn btn-sm btn-primary" onclick="applyTemplate(${idx})">立即载入</button>
+              ${t.is_builtin ? "" : `<button class="btn btn-sm btn-ghost" onclick="deleteTemplate('${esc(t.template_id)}')">删除</button>`}
+            </div>
+          </div>
+          ${t.description ? `<div style="font-size:12px;color:var(--text-secondary);margin-bottom:6px;">${esc(t.description)}</div>` : ""}
+          <div style="font-size:12px;color:var(--text-muted);background:var(--bg-rail);padding:7px 9px;border-radius:6px;">${esc(t.prompt)}</div>
+        </div>
+      `).join("");
+    }
+
+    function applyTemplate(idx) {
+      const t = (window._templatesCache || [])[idx];
+      if (!t) return;
+      setMode(t.mode || "auto");
+      state.targetAgents = [...(t.target_agents || [])];
+      if (t.commander_agent) state.commanderAgent = t.commander_agent;
+      state.commanderSynthesize = t.commander_synthesize !== false;
+      if (t.agent_models && Object.keys(t.agent_models).length) {
+        state.agentModels = { ...state.agentModels, ...t.agent_models };
+      }
+      renderPipelineBar();
+      renderActiveOverridesBar();
+      const ta = document.getElementById("promptInput");
+      ta.value = t.prompt || "";
+      autoResizeTextarea();
+      closeModal("templatesModal");
+      ta.focus();
+      toast(`已载入模板：${t.name}`);
+    }
+
+    async function saveCurrentAsTemplate() {
+      const promptText = document.getElementById("promptInput").value.trim();
+      if (!promptText) {
+        toast("请先在输入框填写指令内容再存为模板");
+        return;
+      }
+      const name = prompt("给该多 Agent 工作流模板起个名称：", "我的常用工作流");
+      if (!name || !name.trim()) return;
+      const res = await fetch("/api/templates", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: name.trim(),
+          description: `模式: ${state.mode}` + (state.targetAgents.length ? ` · 成员: ${state.targetAgents.join(", ")}` : ""),
+          mode: state.mode,
+          prompt: promptText,
+          target_agents: [...state.targetAgents],
+          commander_agent: state.mode === "delegate" ? (state.commanderAgent || null) : null,
+          commander_synthesize: state.commanderSynthesize,
+          agent_models: { ...state.agentModels },
+        }),
+      });
+      if (res.ok) toast(`已保存模板「${name.trim()}」`);
+      else toast("保存模板失败");
+    }
+
+    async function deleteTemplate(tplId) {
+      const res = await fetch(`/api/templates/${encodeURIComponent(tplId)}`, { method: "DELETE" });
+      if (res.ok) {
+        toast("已删除模板");
+        await openTemplatesModal();
+      }
+    }
+
+    // --- Ctrl+K Command Palette ---
+    function openPalette() {
+      openModal("paletteModal");
+      const inp = document.getElementById("paletteInput");
+      inp.value = "";
+      renderPaletteItems();
+      setTimeout(() => inp.focus(), 20);
+    }
+
+    function buildPaletteCommands() {
+      const cmds = [
+        { group: "快捷操作", title: "全量体检本机 Agent (Doctor)", run: () => runDoctor() },
+        { group: "快捷操作", title: "扫描已打开的桌面 Agent 窗口", run: () => openDesktopModal() },
+        { group: "快捷操作", title: "打开多 Agent 工作流模板库", run: () => openTemplatesModal() },
+        { group: "快捷操作", title: "API 密钥与全局设置", run: () => openSettingsModal() },
+        { group: "快捷操作", title: "新建空白会话", run: () => createNewSession() },
+        { group: "快捷操作", title: "切换明暗主题 (Dark / Light)", run: () => toggleTheme() },
+        { group: "快捷操作", title: "选择本地工作目录 (CWD)", run: () => openDirModal() },
+        { group: "模式切换", title: "切换模式：智能分配 (Auto)", run: () => setMode("auto") },
+        { group: "模式切换", title: "切换模式：统一发放 (Broadcast)", run: () => setMode("broadcast") },
+        { group: "模式切换", title: "切换模式：总控分配 (Delegate)", run: () => setMode("delegate") },
+        { group: "模式切换", title: "切换模式：流水线接力 (Pipeline)", run: () => setMode("pipeline") },
+      ];
+      state.agents.forEach(a => {
+        cmds.push({ group: "智能体", title: `检查 / 配置 ${a.name} (@${a.id})`, run: () => selectAgent(a.id) });
+      });
+      state.sessions.slice(0, 10).forEach(s => {
+        cmds.push({ group: "会话", title: `切换到会话：${s.title}`, run: () => selectSession(s.session_id) });
+      });
+      return cmds;
+    }
+
+    function renderPaletteItems() {
+      const q = (document.getElementById("paletteInput").value || "").trim().toLowerCase();
+      const cmds = buildPaletteCommands().filter(c => !q || c.title.toLowerCase().includes(q) || c.group.toLowerCase().includes(q));
+      window._paletteCmds = cmds;
+      const list = document.getElementById("paletteList");
+      if (!cmds.length) {
+        list.innerHTML = `<div style="padding:14px;color:var(--text-muted);font-size:12.5px;">无匹配项</div>`;
+        return;
+      }
+      list.innerHTML = cmds.slice(0, 20).map((c, idx) => `
+        <div class="dir-item" style="justify-content:space-between;" onclick="runPaletteCmd(${idx})">
+          <span>${esc(c.title)}</span>
+          <span class="tag">${esc(c.group)}</span>
+        </div>
+      `).join("");
+    }
+
+    function runPaletteCmd(idx) {
+      const cmd = (window._paletteCmds || [])[idx];
+      closeModal("paletteModal");
+      if (cmd) cmd.run();
+    }
+
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        openPalette();
+      } else if (e.key === "Escape") {
+        closeModal("paletteModal");
+      }
+    });
 
     boot();
   </script>

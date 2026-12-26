@@ -481,6 +481,26 @@ class OmniAgentHubTests(unittest.TestCase):
         self.assertEqual(r_bind.json()["id"], "kimi-desktop")
         self.assertTrue(r_bind.json()["prefers_desktop"])
 
+        # 5. Workflow Templates CRUD
+        r_tpls = client.get("/api/templates")
+        self.assertEqual(r_tpls.status_code, 200)
+        self.assertGreaterEqual(len(r_tpls.json()), 4)
+
+        r_create_tpl = client.post(
+            "/api/templates",
+            json={
+                "name": "测试自定义模板",
+                "mode": "delegate",
+                "prompt": "测试指令",
+                "commander_agent": "antigravity",
+                "target_agents": ["codex", "doubao"],
+            },
+        )
+        self.assertEqual(r_create_tpl.status_code, 200)
+        tpl_id = r_create_tpl.json()["template_id"]
+        r_del_tpl = client.delete(f"/api/templates/{tpl_id}")
+        self.assertEqual(r_del_tpl.status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,15 @@ from pathlib import Path
 from typing import Dict, Iterator, List, Optional
 
 from .config import DEFAULT_DB_PATH
-from .models import AgentHealth, DispatchResult, SessionDetail, SessionSummary, utc_now_iso
+from .models import (
+    AgentHealth,
+    DispatchResult,
+    ExecutionMode,
+    SessionDetail,
+    SessionSummary,
+    WorkflowTemplate,
+    utc_now_iso,
+)
 
 
 class TaskStore:
@@ -103,6 +111,16 @@ class TaskStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_health_agent_id
                 ON health_snapshots (agent_id, id DESC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS workflow_templates (
+                    template_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                )
                 """
             )
 
@@ -379,3 +397,78 @@ class TaskStore:
             except Exception:
                 continue
         return latest_map
+
+    # --- Workflow Templates CRUD ---
+
+    def save_template(self, tpl: WorkflowTemplate) -> WorkflowTemplate:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO workflow_templates (template_id, name, created_at, payload_json)
+                VALUES (?, ?, ?, ?)
+                """,
+                (tpl.template_id, tpl.name, tpl.created_at, tpl.model_dump_json()),
+            )
+        return tpl
+
+    def list_templates(self) -> List[WorkflowTemplate]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM workflow_templates ORDER BY created_at DESC"
+            ).fetchall()
+        custom: List[WorkflowTemplate] = []
+        for row in rows:
+            try:
+                custom.append(WorkflowTemplate.model_validate_json(row["payload_json"]))
+            except Exception:
+                continue
+        return custom + _BUILTIN_TEMPLATES
+
+    def delete_template(self, template_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM workflow_templates WHERE template_id = ?",
+                (template_id,),
+            )
+            return cur.rowcount > 0
+
+
+_BUILTIN_TEMPLATES: List[WorkflowTemplate] = [
+    WorkflowTemplate(
+        template_id="builtin-arch-code-doc",
+        name="全流程：架构 → 编码 → 中文文档",
+        description="反重力设计方案，Codex 实现代码，豆包撰写中文使用文档",
+        mode=ExecutionMode.PIPELINE,
+        prompt="设计并实现一个支持并发限流与重试机制的 Python HTTP 客户端模块，最后输出简洁的中文使用指南。",
+        target_agents=["antigravity", "codex", "doubao"],
+        is_builtin=True,
+    ),
+    WorkflowTemplate(
+        template_id="builtin-commander-team",
+        name="总控指挥官：自动拆解并统筹交付",
+        description="由 Antigravity 担任总控，自动拆解子任务分派给团队成员，最后统一验收汇总",
+        mode=ExecutionMode.DELEGATE,
+        prompt="请调研当前项目结构，给出性能优化方案、核心重构代码以及一份面向团队的评审说明。",
+        commander_agent="antigravity",
+        commander_synthesize=True,
+        is_builtin=True,
+    ),
+    WorkflowTemplate(
+        template_id="builtin-code-review-dual",
+        name="双引擎代码审查对比",
+        description="同时由 Codex 与 OpenCode 并行审查同一段代码或需求，交叉发现潜在 Bug",
+        mode=ExecutionMode.BROADCAST,
+        prompt="请审查当前工作目录最近的改动，列出潜在 Bug、边界条件风险与可落地的重构建议。",
+        target_agents=["codex", "opencode"],
+        is_builtin=True,
+    ),
+    WorkflowTemplate(
+        template_id="builtin-brainstorm-all",
+        name="全员头脑风暴（统一发放）",
+        description="向所有可用 Agent 同步发放同一指令，横向对比不同模型的思路与创意",
+        mode=ExecutionMode.BROADCAST,
+        prompt="围绕「本地多 Agent 协同工作台」给出 5 个最具差异化的杀手级功能构想，每条附实现路径。",
+        target_agents=[],
+        is_builtin=True,
+    ),
+]

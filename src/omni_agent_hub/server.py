@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from . import __version__
 from .adapters import AdapterExecutor
+from .adapters.desktop_uia_adapter import focus_or_launch_desktop_app
 from .config import AgentRegistry, SettingsManager
 from .discovery import list_agent_models, list_agent_threads, list_running_desktop_windows
 from .doctor import Doctor
@@ -34,6 +35,8 @@ from .models import (
     TaskRequest,
     TransportConfig,
     TransportKind,
+    WorkflowTemplate,
+    WorkflowTemplateCreateRequest,
 )
 from .orchestrator import Orchestrator
 from .storage import TaskStore
@@ -487,6 +490,46 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found.")
         threads = await list_agent_threads(spec, st, limit=limit)
         return [t.model_dump(mode="json") for t in threads]
+
+    @app.post("/api/agents/{agent_id}/focus")
+    async def api_focus_desktop_agent(agent_id: str) -> Dict[str, Any]:
+        spec = reg.get(agent_id)
+        if spec is None:
+            raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found.")
+        desktop_t = next((t for t in spec.transports if t.kind == TransportKind.DESKTOP_UIA), None)
+        if desktop_t is None:
+            raise HTTPException(status_code=400, detail=f"Agent '{agent_id}' has no desktop_uia transport.")
+        return await focus_or_launch_desktop_app(spec, desktop_t)
+
+    # --- Workflow Templates ---
+
+    @app.get("/api/templates")
+    def api_list_templates() -> List[Dict[str, Any]]:
+        return [t.model_dump(mode="json") for t in st.list_templates()]
+
+    @app.post("/api/templates")
+    def api_create_template(req: WorkflowTemplateCreateRequest) -> Dict[str, Any]:
+        tpl = WorkflowTemplate(
+            template_id=f"tpl-{uuid.uuid4().hex[:10]}",
+            name=req.name.strip() or "自定义工作流",
+            description=req.description.strip(),
+            mode=req.mode,
+            prompt=req.prompt,
+            target_agents=req.target_agents,
+            commander_agent=req.commander_agent,
+            commander_synthesize=req.commander_synthesize,
+            agent_models=req.agent_models,
+            is_builtin=False,
+        )
+        saved = st.save_template(tpl)
+        return saved.model_dump(mode="json")
+
+    @app.delete("/api/templates/{template_id}")
+    def api_delete_template(template_id: str) -> Dict[str, Any]:
+        deleted = st.delete_template(template_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Template '{template_id}' not found.")
+        return {"deleted": True, "template_id": template_id}
 
     # --- Settings & Folder Browser ---
 
