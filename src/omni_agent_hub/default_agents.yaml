@@ -52,6 +52,16 @@ agents:
         output_file_flag: "-o"
         cwd_flag: "-C"
         timeout_seconds: 240
+      - kind: desktop_uia
+        priority: 30
+        app_name: Codex
+        window_title_pattern: ".*Codex.*"
+        timeout_seconds: 90
+        extra:
+          auto_launch: true
+          read_reply: true
+          reply_wait_seconds: 30
+          launch_args: ["--force-renderer-accessibility"]
 
   - id: antigravity
     name: Antigravity (反重力)
@@ -104,6 +114,19 @@ agents:
         version_args: ["--version"]
         help_args: ["--help"]
         timeout_seconds: 240
+      - kind: desktop_uia
+        priority: 40
+        app_name: Antigravity
+        window_title_pattern: ".*Antigravity.*"
+        exe_paths:
+          - "%LOCALAPPDATA%\\Programs\\antigravity\\Antigravity.exe"
+          - "%LOCALAPPDATA%\\Programs\\Antigravity IDE\\Antigravity IDE.exe"
+        timeout_seconds: 90
+        extra:
+          auto_launch: true
+          read_reply: true
+          reply_wait_seconds: 30
+          launch_args: ["--force-renderer-accessibility"]
 
   - id: doubao
     name: 豆包 (Doubao)
@@ -154,6 +177,11 @@ agents:
           - "%ProgramFiles%\\Doubao\\Doubao.exe"
         web_url: "https://www.doubao.com/chat/"
         timeout_seconds: 90
+        extra:
+          auto_launch: true
+          read_reply: true
+          reply_wait_seconds: 25
+          launch_args: ["--force-renderer-accessibility"]
 
   - id: opencode
     name: OpenCode
