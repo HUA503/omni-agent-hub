@@ -18,10 +18,12 @@ from pydantic import BaseModel
 from . import __version__
 from .adapters import AdapterExecutor
 from .config import AgentRegistry, SettingsManager
+from .discovery import list_agent_models, list_agent_threads, list_running_desktop_windows
 from .doctor import Doctor
 from .models import (
     AgentHealth,
     AgentSpec,
+    DesktopBindRequest,
     DispatchResult,
     HealthStatus,
     SessionCreateRequest,
@@ -30,6 +32,7 @@ from .models import (
     SessionUpdateRequest,
     SettingsUpdateRequest,
     TaskRequest,
+    TransportConfig,
     TransportKind,
 )
 from .orchestrator import Orchestrator
@@ -44,6 +47,10 @@ class AgentToggleRequest(BaseModel):
 
 class PreferDesktopRequest(BaseModel):
     prefer_desktop: bool
+
+
+class AgentModelUpdateRequest(BaseModel):
+    default_model: str = ""
 
 
 def _enrich_agent(
@@ -385,6 +392,101 @@ def create_app(
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found.")
         return {"deleted": True, "task_id": task_id}
+
+    # --- Desktop Window Discovery & 1-Click Binding ---
+
+    @app.get("/api/desktop/windows")
+    async def api_list_desktop_windows() -> List[Dict[str, Any]]:
+        windows = await list_running_desktop_windows(reg)
+        return [w.model_dump(mode="json") for w in windows]
+
+    @app.post("/api/desktop/bind")
+    async def api_bind_desktop_window(req: DesktopBindRequest) -> Dict[str, Any]:
+        import re as _re
+
+        clean_id = _re.sub(r"[^a-z0-9_-]+", "-", req.id.strip().lower()).strip("-")
+        if not clean_id:
+            raise HTTPException(status_code=400, detail="Invalid agent id.")
+
+        title_pattern = req.window_title_pattern or f".*{_re.escape(req.process_name)}.*"
+        transport = TransportConfig(
+            kind=TransportKind.DESKTOP_UIA,
+            priority=10,
+            enabled=True,
+            app_name=req.process_name,
+            window_title_pattern=title_pattern,
+            exe_paths=[req.exe_path] if req.exe_path else [],
+            timeout_seconds=90,
+            extra={
+                "auto_launch": True,
+                "read_reply": True,
+                "reply_wait_seconds": 25,
+                "launch_args": ["--force-renderer-accessibility"],
+            },
+        )
+        existing = reg.get(clean_id)
+        if existing:
+            others = [t for t in existing.transports if t.kind != TransportKind.DESKTOP_UIA]
+            spec = existing.model_copy(
+                update={
+                    "name": req.name or existing.name,
+                    "enabled": True,
+                    "transports": [transport, *others],
+                }
+            )
+        else:
+            aliases = list(dict.fromkeys([clean_id, req.name, req.process_name, *req.aliases]))
+            spec = AgentSpec(
+                id=clean_id,
+                name=req.name or req.process_name,
+                aliases=[a for a in aliases if a],
+                description=f"已绑定的本机桌面端 Agent ({req.process_name})",
+                enabled=True,
+                capabilities=req.capabilities or ["desktop", "qa", "writing"],
+                keywords=req.keywords or [clean_id, req.name, req.process_name],
+                priority=25,
+                transports=[transport],
+            )
+
+        saved = reg.upsert_user_agent(spec)
+        orchestrator.invalidate_health_cache()
+        health = await exe.probe_agent(saved)
+        st.save_health([health])
+        return _enrich_agent(reg, saved, health)
+
+    # --- Per-Agent Model Selection & Native Thread History ---
+
+    @app.get("/api/agents/{agent_id}/models")
+    async def api_agent_models(agent_id: str) -> Dict[str, Any]:
+        spec = reg.get(agent_id)
+        if spec is None:
+            raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found.")
+        return await list_agent_models(spec)
+
+    @app.post("/api/agents/{agent_id}/model")
+    def api_set_agent_default_model(agent_id: str, body: AgentModelUpdateRequest) -> Dict[str, Any]:
+        spec = reg.get(agent_id)
+        if spec is None:
+            raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found.")
+        new_model = body.default_model.strip()
+        avail = list(spec.available_models)
+        if new_model and new_model not in avail:
+            avail.insert(0, new_model)
+        updated = spec.model_copy(update={"default_model": new_model, "available_models": avail})
+        saved = reg.upsert_user_agent(updated)
+        health = st.get_latest_health().get(saved.id)
+        return _enrich_agent(reg, saved, health)
+
+    @app.get("/api/agents/{agent_id}/threads")
+    async def api_agent_threads(
+        agent_id: str,
+        limit: int = Query(default=20, ge=1, le=60),
+    ) -> List[Dict[str, Any]]:
+        spec = reg.get(agent_id)
+        if spec is None:
+            raise HTTPException(status_code=404, detail=f"Agent '{agent_id}' not found.")
+        threads = await list_agent_threads(spec, st, limit=limit)
+        return [t.model_dump(mode="json") for t in threads]
 
     # --- Settings & Folder Browser ---
 

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import os
+import re
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set
@@ -181,9 +183,17 @@ class Orchestrator:
             resolved_health = (
                 health_map if health_map is not None else await self.get_health_map()
             )
-            route = await asyncio.to_thread(
-                self.router.route, effective_request, resolved_health
-            )
+            if effective_request.mode == ExecutionMode.DELEGATE:
+                route = await self._plan_via_commander(
+                    task_id=resolved_task_id,
+                    request=effective_request,
+                    health_map=resolved_health,
+                    on_event=on_event,
+                )
+            else:
+                route = await asyncio.to_thread(
+                    self.router.route, effective_request, resolved_health
+                )
 
             await self._emit(
                 on_event,
@@ -336,10 +346,14 @@ class Orchestrator:
         session_context: str,
         on_event: Optional[Callable[[Dict[str, Any]], Any]],
     ) -> AgentRunResult:
+        thread_id = request.agent_threads.get(subtask.assigned_agent)
+        thread_ctx = self._build_agent_thread_context(subtask.assigned_agent, thread_id)
+        combined_ctx = "\n\n".join(c for c in (session_context, thread_ctx) if c)
+
         effective_prompt = self._build_subtask_prompt(
             subtask,
             completed,
-            session_context=session_context,
+            session_context=combined_ctx,
         )
         spec = self.registry.get(subtask.assigned_agent)
 
@@ -383,6 +397,8 @@ class Orchestrator:
             cwd=request.cwd,
             timeout=request.timeout_seconds,
             subtask_id=subtask.id,
+            model=request.agent_models.get(spec.id),
+            thread_id=thread_id,
         )
 
         if primary_result.success or not request.allow_fallback:
@@ -478,6 +494,8 @@ class Orchestrator:
         cwd: Optional[str],
         timeout: Optional[int],
         subtask_id: Optional[str],
+        model: Optional[str] = None,
+        thread_id: Optional[str] = None,
     ) -> AgentRunResult:
         spec = self.registry.get(spec_id)
         if spec is None:
@@ -489,12 +507,19 @@ class Orchestrator:
                 error=f"Agent '{spec_id}' not found in registry.",
             )
         try:
+            sig = inspect.signature(self.executor.run_agent)
+            extra: Dict[str, Any] = {}
+            if "model" in sig.parameters:
+                extra["model"] = model
+            if "thread_id" in sig.parameters:
+                extra["thread_id"] = thread_id
             return await self.executor.run_agent(
                 spec=spec,
                 prompt=prompt,
                 cwd=cwd,
                 timeout=timeout,
                 subtask_id=subtask_id,
+                **extra,
             )
         except asyncio.CancelledError:
             raise
@@ -506,6 +531,191 @@ class Orchestrator:
                 success=False,
                 error=f"Unexpected executor error: {exc}",
             )
+
+    def _build_agent_thread_context(
+        self,
+        agent_id: str,
+        thread_id: Optional[str],
+    ) -> str:
+        """If the user selected a historical Omni-Hub thread for this agent, inject it as continuation context."""
+        if not thread_id or not thread_id.startswith("omni:"):
+            return ""
+        ref_task_id = thread_id.split(":", 1)[1].strip()
+        if not ref_task_id:
+            return ""
+        try:
+            prev = self.store.get_dispatch(ref_task_id)
+        except Exception:
+            return ""
+        if prev is None:
+            return ""
+        matched = [r for r in prev.results if r.agent_id == agent_id]
+        prev_out = (matched[0].output if matched else prev.summary) or ""
+        if len(prev_out) > 3500:
+            prev_out = prev_out[:3500] + "\n...[truncated]"
+        return (
+            f"### 续接该 Agent 的历史对话 (Thread {ref_task_id})\n"
+            f"历史任务: {prev.prompt}\n"
+            f"历史回复:\n{prev_out}"
+        )
+
+    async def _plan_via_commander(
+        self,
+        task_id: str,
+        request: TaskRequest,
+        health_map: Dict[str, AgentHealth],
+        on_event: Optional[Callable[[Dict[str, Any]], Any]],
+    ) -> RouteDecision:
+        """Ask a designated Commander Agent to decompose and assign subtasks to other agents."""
+        enabled_agents = self.registry.list_agents(include_disabled=False)
+        commander_spec = self.registry.get(request.commander_agent) if request.commander_agent else None
+        if commander_spec is None:
+            # Default to highest-priority ready/degraded agent
+            ranked = self.router.rank_agents(request.prompt, health_map=health_map)
+            commander_spec = ranked[0] if ranked else (enabled_agents[0] if enabled_agents else None)
+
+        if commander_spec is None:
+            return self.router.route(request, health_map)
+
+        # Determine worker pool (respect explicit target_agents if provided)
+        worker_pool: List[Any] = []
+        if request.target_agents:
+            for tid in request.target_agents:
+                sp = self.registry.get(tid)
+                if sp and sp.enabled and sp.id not in {w.id for w in worker_pool}:
+                    worker_pool.append(sp)
+        if not worker_pool:
+            worker_pool = [
+                a
+                for a in enabled_agents
+                if a.id != commander_spec.id
+                and (
+                    not health_map.get(a.id)
+                    or health_map[a.id].status != HealthStatus.UNAVAILABLE
+                )
+            ]
+        if not worker_pool:
+            worker_pool = [a for a in enabled_agents if a.id != commander_spec.id] or [commander_spec]
+
+        await self._emit(
+            on_event,
+            {
+                "type": "commander_planning",
+                "task_id": task_id,
+                "commander_id": commander_spec.id,
+                "commander_name": commander_spec.name,
+                "worker_pool": [w.id for w in worker_pool],
+            },
+        )
+
+        roster_lines = [
+            f"- id: {w.id} | name: {w.name} | capabilities: {', '.join(w.capabilities)} | desc: {w.description}"
+            for w in worker_pool
+        ]
+        planner_prompt = (
+            "你现在担任多智能体团队的【总控指挥官 (Commander)】。\n"
+            "请根据用户的目标，将任务拆解为 1~4 个清晰的子任务，并分配给下面最合适的执行 Agent。\n"
+            "请严格只输出一个 JSON 对象（不要加多余解释），格式如下：\n"
+            '{"reasoning": "分配思路说明", "subtasks": [{"id": "st-1", "title": "简短标题", "assigned_agent": "agent_id", "prompt": "发给该Agent的具体指令", "depends_on": []}]}\n\n'
+            "可用执行 Agent 列表：\n"
+            + "\n".join(roster_lines)
+            + f"\n\n用户目标：\n{request.prompt}"
+        )
+
+        plan_res = await self._invoke_agent(
+            spec_id=commander_spec.id,
+            prompt=planner_prompt,
+            cwd=request.cwd,
+            timeout=min(request.timeout_seconds, 120),
+            subtask_id="commander-plan",
+            model=request.agent_models.get(commander_spec.id),
+            thread_id=request.agent_threads.get(commander_spec.id),
+        )
+
+        parsed_subtasks: List[SubTask] = []
+        reasoning = f"由总控 @{commander_spec.id} ({commander_spec.name}) 分配任务。"
+        valid_ids = {w.id for w in worker_pool} | {commander_spec.id}
+
+        if plan_res.success and plan_res.output:
+            raw_text = plan_res.output.strip()
+            json_blob = None
+            fence = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", raw_text)
+            if fence:
+                json_blob = fence.group(1)
+            else:
+                brace = re.search(r"\{[\s\S]*\}", raw_text)
+                if brace:
+                    json_blob = brace.group(0)
+            if json_blob:
+                try:
+                    data = json.loads(json_blob)
+                    if isinstance(data.get("reasoning"), str) and data["reasoning"].strip():
+                        reasoning = f"[总控 @{commander_spec.id}] {data['reasoning'].strip()}"
+                    for idx, item in enumerate(data.get("subtasks") or [], 1):
+                        if not isinstance(item, dict):
+                            continue
+                        assigned = str(item.get("assigned_agent") or "").strip()
+                        sp = self.registry.get(assigned)
+                        assigned_id = sp.id if (sp and sp.id in valid_ids) else worker_pool[(idx - 1) % len(worker_pool)].id
+                        st_prompt = str(item.get("prompt") or "").strip() or request.prompt
+                        st_id = str(item.get("id") or f"st-{idx}").strip()
+                        deps = [str(d) for d in (item.get("depends_on") or []) if isinstance(d, str)]
+                        parsed_subtasks.append(
+                            SubTask(
+                                id=st_id,
+                                title=str(item.get("title") or f"子任务 {idx}").strip(),
+                                prompt=st_prompt,
+                                assigned_agent=assigned_id,
+                                reason=f"由总控 @{commander_spec.id} 分配",
+                                depends_on=deps,
+                            )
+                        )
+                except Exception:
+                    parsed_subtasks = []
+
+        # Graceful fallback if commander failed or did not emit valid JSON
+        if not parsed_subtasks:
+            fallback_targets = [w.id for w in worker_pool[:3]]
+            reasoning = (
+                f"[总控 @{commander_spec.id}] "
+                + ("未能输出标准 JSON 计划，已自动降级为并行分配给团队成员。" if plan_res.success else f"总控规划失败 ({plan_res.error})，已自动降级分配。")
+            )
+            for idx, wid in enumerate(fallback_targets, 1):
+                parsed_subtasks.append(
+                    SubTask(
+                        id=f"st-{idx}",
+                        title=f"成员任务 {idx}",
+                        prompt=request.prompt,
+                        assigned_agent=wid,
+                        reason=f"总控 @{commander_spec.id} 降级分配",
+                    )
+                )
+
+        # Optional final synthesis step by Commander
+        if request.commander_synthesize and parsed_subtasks:
+            worker_ids = [st.id for st in parsed_subtasks]
+            parsed_subtasks.append(
+                SubTask(
+                    id="st-synth",
+                    title="总控验收与汇总",
+                    prompt=(
+                        f"请作为总控指挥官，基于以上各执行 Agent 的产出结果，针对用户原始目标「{request.prompt}」"
+                        "进行验收、整合与最终汇总输出。"
+                    ),
+                    assigned_agent=commander_spec.id,
+                    reason=f"由总控 @{commander_spec.id} 统一汇总各成员结果",
+                    depends_on=worker_ids,
+                )
+            )
+
+        selected = list(dict.fromkeys(st.assigned_agent for st in parsed_subtasks))
+        return RouteDecision(
+            mode=ExecutionMode.DELEGATE,
+            selected_agents=selected,
+            subtasks=parsed_subtasks,
+            reasoning=reasoning,
+            router_type=f"commander:{commander_spec.id}",
+        )
 
     @staticmethod
     def _build_subtask_prompt(

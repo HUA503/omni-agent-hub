@@ -157,6 +157,8 @@ class AdapterExecutor:
         timeout: Optional[int] = None,
         subtask_id: Optional[str] = None,
         allow_fallback: bool = True,
+        model: Optional[str] = None,
+        thread_id: Optional[str] = None,
     ) -> AgentRunResult:
         """Execute a prompt against an agent, automatically falling back across transports."""
         started = time.perf_counter()
@@ -187,12 +189,22 @@ class AdapterExecutor:
 
             effective_timeout = timeout if timeout is not None else transport.timeout_seconds
             try:
+                import inspect as _inspect
+
+                sig = _inspect.signature(adapter.invoke)
+                extra_kwargs: Dict[str, Any] = {}
+                if "model" in sig.parameters:
+                    extra_kwargs["model"] = model
+                if "thread_id" in sig.parameters:
+                    extra_kwargs["thread_id"] = thread_id
+
                 output, raw_meta = await adapter.invoke(
                     spec=spec,
                     transport=transport,
                     prompt=prompt,
                     cwd=cwd,
                     timeout=effective_timeout,
+                    **extra_kwargs,
                 )
                 return AgentRunResult(
                     agent_id=spec.id,

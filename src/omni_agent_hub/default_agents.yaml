@@ -9,6 +9,12 @@ agents:
     description: OpenAI Codex 本地编程 Agent，擅长代码生成、重构、调试、代码审查与终端工程任务。
     enabled: true
     priority: 10
+    default_model: ""
+    available_models:
+      - gpt-5.4
+      - gpt-5.3-codex
+      - o3
+      - o4-mini
     capabilities:
       - coding
       - refactor
@@ -51,6 +57,8 @@ agents:
           "--color": ["--color", "never"]
         output_file_flag: "-o"
         cwd_flag: "-C"
+        model_flag: "-m"
+        resume_subcommand: "resume"
         timeout_seconds: 240
       - kind: desktop_uia
         priority: 30
@@ -69,6 +77,11 @@ agents:
     description: Google Antigravity 全能智能体，擅长复杂任务规划、多步骤架构设计、跨文件工程与研究分析。
     enabled: true
     priority: 15
+    default_model: flash
+    available_models:
+      - flash
+      - pro
+      - flash_lite
     capabilities:
       - planning
       - architecture
@@ -134,6 +147,12 @@ agents:
     description: 字节跳动豆包智能体，擅长中文写作、方案润色、翻译、创意文案、日常问答与快速信息整理。
     enabled: true
     priority: 20
+    default_model: doubao-1-5-pro-32k-250115
+    available_models:
+      - doubao-1-5-pro-32k-250115
+      - doubao-1-5-thinking-pro-250415
+      - doubao-1-5-lite-32k-250115
+      - deepseek-r1-250120
     capabilities:
       - chinese_writing
       - copywriting
@@ -189,6 +208,11 @@ agents:
     description: 开源终端编程 Agent（OpenCode），支持多模型切换与快速代码问答/修改。
     enabled: true
     priority: 30
+    default_model: ""
+    available_models:
+      - openai/gpt-4o
+      - anthropic/claude-sonnet-4
+      - google/gemini-2.5-pro
     capabilities:
       - coding
       - debugging
@@ -211,6 +235,8 @@ agents:
         help_args: ["run", "--help"]
         optional_flags:
           "--format": ["--format", "default"]
+        model_flag: "-m"
+        session_flag: "-s"
         timeout_seconds: 180
 
   - id: claude
@@ -275,6 +301,10 @@ agents:
     description: DeepSeek 云端推理与编程模型（配置 DEEPSEEK_API_KEY 后自动激活）。
     enabled: true
     priority: 45
+    default_model: deepseek-chat
+    available_models:
+      - deepseek-chat
+      - deepseek-reasoner
     capabilities:
       - reasoning
       - math
@@ -300,6 +330,11 @@ agents:
     description: 本地运行的 Ollama 开源大模型（离线隐私、零费用）。
     enabled: true
     priority: 60
+    default_model: qwen2.5:latest
+    available_models:
+      - qwen2.5:latest
+      - llama3.2:latest
+      - deepseek-r1:8b
     capabilities:
       - offline
       - privacy

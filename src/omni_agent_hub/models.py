@@ -25,6 +25,7 @@ class ExecutionMode(str, Enum):
     DIRECT = "direct"
     BROADCAST = "broadcast"
     PIPELINE = "pipeline"
+    DELEGATE = "delegate"
 
 
 class HealthStatus(str, Enum):
@@ -57,6 +58,9 @@ class TransportConfig(BaseModel):
     json_output_flag: Optional[str] = None
     output_file_flag: Optional[str] = None
     cwd_flag: Optional[str] = None
+    model_flag: Optional[str] = None
+    resume_subcommand: Optional[str] = None
+    session_flag: Optional[str] = None
     timeout_seconds: int = 180
 
     # HTTP / OpenAI-compatible API fields
@@ -86,6 +90,8 @@ class AgentSpec(BaseModel):
     enabled: bool = True
     capabilities: List[str] = Field(default_factory=list)
     keywords: List[str] = Field(default_factory=list)
+    available_models: List[str] = Field(default_factory=list)
+    default_model: Optional[str] = None
     priority: int = 50
     transports: List[TransportConfig] = Field(default_factory=list)
     metadata: Dict[str, Any] = Field(default_factory=dict)
@@ -121,6 +127,10 @@ class TaskRequest(BaseModel):
     prompt: str
     mode: ExecutionMode = ExecutionMode.AUTO
     target_agents: List[str] = Field(default_factory=list)
+    commander_agent: Optional[str] = None
+    commander_synthesize: bool = True
+    agent_models: Dict[str, str] = Field(default_factory=dict)
+    agent_threads: Dict[str, str] = Field(default_factory=dict)
     session_id: Optional[str] = None
     use_session_context: bool = True
     cwd: Optional[str] = None
@@ -208,3 +218,38 @@ class SettingItem(BaseModel):
 
 class SettingsUpdateRequest(BaseModel):
     values: Dict[str, Optional[str]] = Field(default_factory=dict)
+
+
+class AgentThread(BaseModel):
+    """A native or Omni-Hub historical conversation belonging to a specific agent."""
+
+    thread_id: str
+    title: str
+    source: str = "omni_hub"  # "codex_native" | "antigravity_native" | "opencode_native" | "omni_hub"
+    updated_at: Optional[str] = None
+    cwd: Optional[str] = None
+    resumable: bool = True
+    preview: str = ""
+
+
+class DesktopWindowInfo(BaseModel):
+    """A currently open Windows desktop application window."""
+
+    pid: int
+    process_name: str
+    window_title: str
+    exe_path: Optional[str] = None
+    bound_agent_id: Optional[str] = None
+    is_ai_candidate: bool = False
+
+
+class DesktopBindRequest(BaseModel):
+    id: str
+    name: str
+    process_name: str
+    window_title_pattern: Optional[str] = None
+    exe_path: Optional[str] = None
+    aliases: List[str] = Field(default_factory=list)
+    capabilities: List[str] = Field(default_factory=list)
+    keywords: List[str] = Field(default_factory=list)
+

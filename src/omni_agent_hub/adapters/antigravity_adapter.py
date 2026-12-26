@@ -182,6 +182,8 @@ class AntigravityHTTPAdapter(BaseAdapter):
         prompt: str,
         cwd: Optional[str] = None,
         timeout: Optional[int] = None,
+        model: Optional[str] = None,
+        thread_id: Optional[str] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         address, token = self._get_connection()
         if not address or not token:
@@ -192,13 +194,13 @@ class AntigravityHTTPAdapter(BaseAdapter):
 
         effective_timeout = float(timeout if timeout is not None else transport.timeout_seconds)
         poll_interval = float(transport.extra.get("poll_interval_seconds", 2.0))
-        model = str(transport.extra.get("default_model", "flash"))
+        resolved_model = (model or spec.default_model or str(transport.extra.get("default_model", "flash"))).strip()
         headers = self._headers(token)
 
         title_snippet = " ".join(prompt.strip().split())[:48] or "Task"
         create_payload: Dict[str, Any] = {
             "title": f"Omni Hub: {title_snippet}",
-            "model": model,
+            "model": resolved_model,
             "tags": ["omni-agent-hub"],
             "prompt": [{"text": prompt}],
         }

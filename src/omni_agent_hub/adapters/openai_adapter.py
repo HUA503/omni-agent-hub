@@ -113,6 +113,8 @@ class OpenAIAPIAdapter(BaseAdapter):
         prompt: str,
         cwd: Optional[str] = None,
         timeout: Optional[int] = None,
+        model: Optional[str] = None,
+        thread_id: Optional[str] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         if not transport.base_url:
             raise AdapterError("OpenAI-compatible transport missing base_url.", recoverable=True)
@@ -125,8 +127,8 @@ class OpenAIAPIAdapter(BaseAdapter):
                 recoverable=True,
             )
 
-        model = self._resolve_model(transport)
-        if not model:
+        resolved_model = (model or self._resolve_model(transport) or spec.default_model or "").strip()
+        if not resolved_model:
             raise AdapterError("No model specified for OpenAI-compatible transport.", recoverable=True)
 
         url = f"{transport.base_url.rstrip('/')}/chat/completions"
@@ -141,7 +143,7 @@ class OpenAIAPIAdapter(BaseAdapter):
         messages.append({"role": "user", "content": prompt})
 
         payload: Dict[str, Any] = {
-            "model": model,
+            "model": resolved_model,
             "messages": messages,
         }
         if "temperature" in transport.extra:

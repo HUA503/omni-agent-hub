@@ -313,6 +313,8 @@ class CLIAdapter(BaseAdapter):
         prompt: str,
         cwd: Optional[str] = None,
         timeout: Optional[int] = None,
+        model: Optional[str] = None,
+        thread_id: Optional[str] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         exe = resolve_executable(transport.command, transport.fallback_commands)
         if not exe:
@@ -335,11 +337,35 @@ class CLIAdapter(BaseAdapter):
         if transport.subcommand:
             cmd_args.append(transport.subcommand)
 
+        # Native CLI thread resume (e.g. `codex exec resume <id>` or `opencode run -s <id>`)
+        resuming_via_subcommand = False
+        if thread_id and not thread_id.startswith("omni:"):
+            if transport.resume_subcommand:
+                cmd_args.append(transport.resume_subcommand)
+                if thread_id == "__last__":
+                    cmd_args.append("--last")
+                else:
+                    cmd_args.append(thread_id)
+                resuming_via_subcommand = True
+            elif transport.session_flag:
+                if thread_id == "__continue__":
+                    cmd_args.append("--continue")
+                else:
+                    cmd_args.extend([transport.session_flag, thread_id])
+
         injected_flags: List[str] = []
         for token, flags in transport.optional_flags.items():
+            if resuming_via_subcommand and token in ("--ephemeral", "--sandbox"):
+                continue
             if token in help_text:
                 cmd_args.extend(flags)
                 injected_flags.append(token)
+
+        effective_model = (model or spec.default_model or "").strip()
+        if effective_model and transport.model_flag:
+            if not help_text or transport.model_flag in help_text:
+                cmd_args.extend([transport.model_flag, effective_model])
+                injected_flags.append(transport.model_flag)
 
         if transport.json_output_flag:
             if not help_text or transport.json_output_flag in help_text:

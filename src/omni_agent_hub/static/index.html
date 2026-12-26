@@ -1223,8 +1223,9 @@
         <div class="rail-sec-head">
           <span class="rail-sec-title">智能体编队 (<span id="agentTotal" class="tabular">0</span>)</span>
           <div style="display:flex;gap:4px;">
-            <button class="btn btn-sm" id="btnDoctor" onclick="runDoctor()">体检</button>
-            <button class="btn btn-sm btn-primary" onclick="openAgentModal()">+ 新增</button>
+            <button class="btn btn-sm" id="btnDoctor" onclick="runDoctor()" title="扫描本机全部 Agent 状态">体检</button>
+            <button class="btn btn-sm" onclick="openDesktopModal()" title="扫描电脑上已打开的其他 Agent 桌面窗口并一键绑定">桌面</button>
+            <button class="btn btn-sm btn-primary" onclick="openAgentModal()">+</button>
           </div>
         </div>
         <div class="fleet-counts tabular">
@@ -1243,7 +1244,8 @@
           <div class="session-heading" id="sessionTitle" onclick="renameActiveSession()" title="点击重命名会话">新会话</div>
           <div class="mode-segmented" id="modeGroup">
             <button class="mode-seg-btn active" data-mode="auto">智能分配</button>
-            <button class="mode-seg-btn" data-mode="broadcast">并行对比</button>
+            <button class="mode-seg-btn" data-mode="broadcast">统一发放</button>
+            <button class="mode-seg-btn" data-mode="delegate">总控分配</button>
             <button class="mode-seg-btn" data-mode="pipeline">流水线</button>
             <button class="mode-seg-btn" data-mode="direct">定向</button>
           </div>
@@ -1276,6 +1278,7 @@
       <div class="composer-dock">
         <div class="composer-inner">
           <div class="mention-pop" id="mentionPop"></div>
+          <div id="activeOverridesBar" style="display:none;flex-wrap:wrap;gap:6px;margin-bottom:7px;"></div>
           <div class="composer-toolbar">
             <div class="composer-opts">
               <button class="btn btn-sm" onclick="triggerMentionButton()" title="插入 @点名">@ 点名</button>
@@ -1465,6 +1468,28 @@
     </div>
   </div>
 
+  <!-- Desktop Windows Scanner Modal -->
+  <div class="modal-backdrop" id="desktopModal" onclick="if(event.target===this) closeModal('desktopModal')">
+    <div class="modal" style="max-width:680px;">
+      <div class="modal-head">
+        <div class="modal-title">扫描本机已打开的 Agent 桌面窗口</div>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-sm" onclick="refreshDesktopWindows()">重新扫描</button>
+          <button class="btn btn-ghost btn-icon" onclick="closeModal('desktopModal')">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div style="font-size:12px;color:var(--text-secondary);">
+          打开任意桌面版 AI 软件（如豆包、Cursor、Trae、Kimi、Claude Desktop、Cherry Studio、元宝等）后点击「绑定」，即可直接在本 Web 界面中向它发指令或参与多 Agent 协同。
+        </div>
+        <div id="desktopWindowsList" style="display:flex;flex-direction:column;gap:8px;max-height:380px;overflow-y:auto;"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeModal('desktopModal')">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-stack" id="toastStack"></div>
 
   <script>
@@ -1476,6 +1501,13 @@
       selectedAgentId: null,
       mode: "auto",
       targetAgents: [],
+      commanderAgent: "",
+      commanderSynthesize: true,
+      agentModels: {},
+      agentThreads: {},
+      agentThreadLabels: {},
+      modelCache: {},
+      threadCache: {},
       cwd: "",
       defaultCwd: "",
       runningTaskId: null,
@@ -1927,6 +1959,19 @@
         </div>
 
         <div class="insp-block">
+          <div class="insp-label">模型选择 (Model)</div>
+          <div id="inspModelBox" style="font-size:12px;color:var(--text-muted);">加载模型列表中...</div>
+        </div>
+
+        <div class="insp-block">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+            <span class="insp-label" style="margin:0;">该 Agent 历史对话（点击续聊）</span>
+            <button class="btn btn-ghost btn-sm" onclick="loadInspectorExtras('${esc(agent.id)}', true)">刷新</button>
+          </div>
+          <div id="inspThreadBox" style="font-size:12px;color:var(--text-muted);max-height:210px;overflow-y:auto;">加载历史对话中...</div>
+        </div>
+
+        <div class="insp-block">
           <div class="insp-label">多通道降级链（按优先级）</div>
           ${transportHtml || `<div style="font-size:12px;color:var(--text-muted);">未配置通道</div>`}
         </div>
@@ -1949,6 +1994,216 @@
           </button>
         ` : ""}
       `;
+      loadInspectorExtras(agent.id, false);
+    }
+
+    async function loadInspectorExtras(agentId, force = false) {
+      try {
+        if (force || !state.modelCache[agentId]) {
+          const r = await fetch(`/api/agents/${encodeURIComponent(agentId)}/models`);
+          if (r.ok) state.modelCache[agentId] = await r.json();
+        }
+      } catch (_) {}
+      try {
+        if (force || !state.threadCache[agentId]) {
+          const r = await fetch(`/api/agents/${encodeURIComponent(agentId)}/threads?limit=15`);
+          if (r.ok) state.threadCache[agentId] = await r.json();
+        }
+      } catch (_) {}
+      if (state.selectedAgentId !== agentId) return;
+      renderInspectorModelBox(agentId);
+      renderInspectorThreadBox(agentId);
+    }
+
+    function renderInspectorModelBox(agentId) {
+      const box = document.getElementById("inspModelBox");
+      if (!box) return;
+      const info = state.modelCache[agentId] || { default_model: "", models: [] };
+      const activeModel = state.agentModels[agentId] ?? info.default_model ?? "";
+      const options = Array.from(new Set([...(info.models || []), activeModel].filter(Boolean)));
+      box.innerHTML = `
+        <div style="display:flex;gap:6px;margin-bottom:6px;">
+          <select id="inspModelSelect" style="flex:1;padding:6px 8px;border-radius:6px;border:1px solid var(--border-hairline);background:var(--bg-input);color:var(--text-primary);font-size:12px;" onchange="setAgentModel('${esc(agentId)}', this.value)">
+            <option value="">默认 (${esc(info.default_model || "由 Agent 自动决定")})</option>
+            ${options.map(m => `<option value="${esc(m)}" ${m === activeModel ? "selected" : ""}>${esc(m)}</option>`).join("")}
+          </select>
+          <button class="btn btn-sm" onclick="persistAgentDefaultModel('${esc(agentId)}')" title="保存为该 Agent 的默认模型">设为默认</button>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <input id="inspCustomModel" placeholder="或输入自定义模型名..." style="flex:1;padding:5px 8px;border-radius:6px;border:1px solid var(--border-hairline);background:var(--bg-input);color:var(--text-primary);font-size:12px;" />
+          <button class="btn btn-sm" onclick="applyCustomModel('${esc(agentId)}')">应用</button>
+        </div>
+      `;
+    }
+
+    function setAgentModel(agentId, modelName) {
+      const v = (modelName || "").trim();
+      if (v) state.agentModels[agentId] = v;
+      else delete state.agentModels[agentId];
+      renderActiveOverridesBar();
+    }
+
+    function applyCustomModel(agentId) {
+      const inp = document.getElementById("inspCustomModel");
+      if (!inp) return;
+      const v = inp.value.trim();
+      if (!v) return;
+      state.agentModels[agentId] = v;
+      if (state.modelCache[agentId] && !state.modelCache[agentId].models.includes(v)) {
+        state.modelCache[agentId].models.unshift(v);
+      }
+      renderInspectorModelBox(agentId);
+      renderActiveOverridesBar();
+      toast(`已将 @${agentId} 本次模型设为 ${v}`);
+    }
+
+    async function persistAgentDefaultModel(agentId) {
+      const sel = document.getElementById("inspModelSelect");
+      const val = (sel ? sel.value : (state.agentModels[agentId] || "")).trim();
+      const res = await fetch(`/api/agents/${encodeURIComponent(agentId)}/model`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ default_model: val }),
+      });
+      if (res.ok) {
+        if (state.modelCache[agentId]) state.modelCache[agentId].default_model = val;
+        toast(`已保存 @${agentId} 默认模型：${val || "自动"}`);
+        await loadAgents(false);
+      }
+    }
+
+    function renderInspectorThreadBox(agentId) {
+      const box = document.getElementById("inspThreadBox");
+      if (!box) return;
+      const threads = state.threadCache[agentId] || [];
+      const activeTid = state.agentThreads[agentId] || "";
+      if (!threads.length) {
+        box.innerHTML = `<div style="color:var(--text-muted);font-size:12px;">暂无该 Agent 的历史对话记录。</div>`;
+        return;
+      }
+      const sourceLabels = {
+        codex_native: "Codex 原生",
+        antigravity_native: "反重力原生",
+        opencode_native: "OpenCode",
+        omni_hub: "Hub 历史",
+      };
+      box.innerHTML = threads.map(t => {
+        const isSel = t.thread_id === activeTid;
+        return `
+          <div style="padding:6px 8px;border-radius:6px;border:1px solid ${isSel ? "var(--accent)" : "var(--border-hairline)"};background:${isSel ? "var(--accent-soft)" : "var(--bg-rail)"};margin-bottom:5px;cursor:pointer;" onclick="toggleAgentThread('${esc(agentId)}', '${esc(t.thread_id)}', '${esc(t.title).replace(/'/g, "\\'")}')">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+              <span style="font-size:12px;font-weight:500;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(t.title)}</span>
+              <span class="tag ${isSel ? "tag-accent" : ""}" style="flex-shrink:0;">${isSel ? "已选中" : esc(sourceLabels[t.source] || t.source)}</span>
+            </div>
+            ${t.preview ? `<div style="font-size:11px;color:var(--text-muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(t.preview)}</div>` : ""}
+          </div>
+        `;
+      }).join("");
+    }
+
+    function toggleAgentThread(agentId, threadId, title) {
+      if (state.agentThreads[agentId] === threadId) {
+        delete state.agentThreads[agentId];
+        delete state.agentThreadLabels[agentId];
+        toast(`已取消 @${agentId} 的历史对话续聊`);
+      } else {
+        state.agentThreads[agentId] = threadId;
+        state.agentThreadLabels[agentId] = title;
+        toast(`已选择续聊 @${agentId}：${title}`);
+      }
+      renderInspectorThreadBox(agentId);
+      renderActiveOverridesBar();
+    }
+
+    function renderActiveOverridesBar() {
+      const bar = document.getElementById("activeOverridesBar");
+      if (!bar) return;
+      const pills = [];
+      Object.entries(state.agentModels).forEach(([aid, model]) => {
+        if (!model) return;
+        pills.push(`<span class="tag tag-accent" style="gap:5px;">@${esc(aid)} 模型: <strong class="mono">${esc(model)}</strong> <button style="border:none;background:transparent;color:inherit;cursor:pointer;" onclick="delete state.agentModels['${esc(aid)}'];renderActiveOverridesBar();if(state.selectedAgentId==='${esc(aid)}')renderInspectorModelBox('${esc(aid)}');">✕</button></span>`);
+      });
+      Object.entries(state.agentThreads).forEach(([aid, tid]) => {
+        if (!tid) return;
+        const lbl = state.agentThreadLabels[aid] || tid;
+        pills.push(`<span class="tag tag-ready" style="gap:5px;">@${esc(aid)} 续聊: <strong>${esc(lbl.slice(0, 22))}</strong> <button style="border:none;background:transparent;color:inherit;cursor:pointer;" onclick="delete state.agentThreads['${esc(aid)}'];delete state.agentThreadLabels['${esc(aid)}'];renderActiveOverridesBar();if(state.selectedAgentId==='${esc(aid)}')renderInspectorThreadBox('${esc(aid)}');">✕</button></span>`);
+      });
+      bar.style.display = pills.length ? "flex" : "none";
+      bar.innerHTML = pills.join("");
+    }
+
+    // --- Desktop Window Scanner & 1-Click Binder ---
+    async function openDesktopModal() {
+      openModal("desktopModal");
+      await refreshDesktopWindows();
+    }
+
+    async function refreshDesktopWindows() {
+      const list = document.getElementById("desktopWindowsList");
+      list.innerHTML = `<div style="color:var(--text-muted);font-size:12.5px;">正在扫描当前打开的 Windows 桌面窗口...</div>`;
+      try {
+        const res = await fetch("/api/desktop/windows");
+        if (!res.ok) throw new Error(await res.text());
+        const wins = await res.json();
+        if (!wins.length) {
+          list.innerHTML = `<div style="color:var(--text-muted);font-size:12.5px;">未检测到可绑定的桌面窗口。请先打开豆包、Cursor、Trae、Kimi 等桌面客户端后点击「重新扫描」。</div>`;
+          return;
+        }
+        list.innerHTML = wins.map((w, idx) => {
+          const safeProc = esc(w.process_name);
+          const safeTitle = esc(w.window_title);
+          const badge = w.bound_agent_id
+            ? `<span class="tag tag-ready">已绑定 @${esc(w.bound_agent_id)}</span>`
+            : (w.is_ai_candidate ? `<span class="tag tag-accent">推荐 AI 客户端</span>` : `<span class="tag">桌面应用</span>`);
+          return `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border:1px solid var(--border-hairline);border-radius:8px;background:var(--bg-surface);">
+              <div style="min-width:0;flex:1;">
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:3px;">
+                  <strong style="font-size:13px;">${safeProc}</strong>
+                  ${badge}
+                </div>
+                <div style="font-size:12px;color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${safeTitle}">${safeTitle}</div>
+                ${w.exe_path ? `<div class="mono" style="font-size:11px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(w.exe_path)}</div>` : ""}
+              </div>
+              <button class="btn btn-sm ${w.bound_agent_id ? "" : "btn-primary"}" onclick="bindDesktopWindow(${idx})">
+                ${w.bound_agent_id ? "更新绑定" : "一键绑定"}
+              </button>
+            </div>
+          `;
+        }).join("");
+        window._lastScannedWindows = wins;
+      } catch (err) {
+        list.innerHTML = `<div class="error-banner">扫描失败: ${esc(err.message)}</div>`;
+      }
+    }
+
+    async function bindDesktopWindow(idx) {
+      const w = (window._lastScannedWindows || [])[idx];
+      if (!w) return;
+      const defaultId = (w.bound_agent_id || w.process_name.toLowerCase().replace(/[^a-z0-9]+/g, "-"));
+      const name = prompt("为该桌面 Agent 起一个显示名称：", w.bound_agent_id ? w.process_name : `${w.process_name} 桌面版`);
+      if (!name || !name.trim()) return;
+
+      const res = await fetch("/api/desktop/bind", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: defaultId,
+          name: name.trim(),
+          process_name: w.process_name,
+          exe_path: w.exe_path || null,
+          aliases: [w.process_name, name.trim()],
+        }),
+      });
+      if (res.ok) {
+        const bound = await res.json();
+        closeModal("desktopModal");
+        state.selectedAgentId = bound.id;
+        await loadAgents(false);
+        toast(`已绑定桌面 Agent：${bound.name} (@${bound.id})，现在可直接调用！`);
+      } else {
+        toast("绑定失败: " + (await res.text()));
+      }
     }
 
     async function runDoctor() {
@@ -2055,35 +2310,75 @@
       renderPipelineBar();
     }
 
+    function selectAllHealthyTargets() {
+      const healthy = state.agents
+        .filter(a => a.enabled && a.health?.status !== "unavailable")
+        .map(a => a.id);
+      state.targetAgents = healthy.length ? healthy : state.agents.filter(a => a.enabled).map(a => a.id);
+      renderPipelineBar();
+    }
+
     function renderPipelineBar() {
       const bar = document.getElementById("pipelineBar");
       const show = state.mode !== "auto" || state.targetAgents.length > 0;
       bar.classList.toggle("visible", show);
       if (!show) return;
 
+      const enabled = state.agents.filter(a => a.enabled);
       const chain = document.getElementById("pipelineChain");
-      const label = state.mode === "pipeline" ? "接力顺序：" : state.mode === "broadcast" ? "并行目标：" : "指定目标：";
-      if (!state.targetAgents.length) {
-        chain.innerHTML = `<span style="font-size:12px;color:var(--text-muted);">${label}点击下方 Agent 加入（留空则自动选择可用 Agent）</span>`;
+
+      if (state.mode === "delegate") {
+        if (!state.commanderAgent && enabled.length) {
+          const pref = enabled.find(a => a.id === "antigravity" || a.id === "codex") || enabled[0];
+          state.commanderAgent = pref.id;
+        }
+        const workerChips = state.targetAgents.length
+          ? state.targetAgents.map((aid, idx) => {
+              const ag = state.agents.find(x => x.id === aid);
+              return `<span class="pipeline-node"><span>${esc(ag ? ag.name : aid)}</span><button onclick="removeTargetAt(${idx})">✕</button></span>`;
+            }).join("") + `<button class="btn btn-ghost btn-sm" onclick="state.targetAgents=[];renderPipelineBar();">全部可用</button>`
+          : `<span style="font-size:12px;color:var(--text-muted);">成员池：默认全部可用 Agent（或点击下方限定）</span>`;
+
+        chain.innerHTML = `
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span style="font-size:12px;font-weight:600;color:var(--text-primary);">总控指挥官：</span>
+            <select style="padding:4px 8px;border-radius:6px;border:1px solid var(--accent-border);background:var(--bg-input);color:var(--text-primary);font-size:12px;" onchange="state.commanderAgent=this.value">
+              ${enabled.map(a => `<option value="${esc(a.id)}" ${a.id === state.commanderAgent ? "selected" : ""}>${esc(a.name)} (@${esc(a.id)})</option>`).join("")}
+            </select>
+            <label class="check-label">
+              <input type="checkbox" ${state.commanderSynthesize ? "checked" : ""} onchange="state.commanderSynthesize=this.checked" />
+              执行完由总控验收汇总
+            </label>
+            <span style="color:var(--border-strong);">|</span>
+            ${workerChips}
+          </div>
+        `;
       } else {
-        chain.innerHTML = `<span style="font-size:12px;color:var(--text-secondary);">${label}</span>` +
-          state.targetAgents.map((aid, idx) => {
-            const ag = state.agents.find(x => x.id === aid);
-            const arrow = (state.mode === "pipeline" && idx < state.targetAgents.length - 1) ? `<span class="pipeline-arrow">→</span>` : "";
-            return `
-              <span class="pipeline-node">
-                <span>${state.mode === "pipeline" ? (idx + 1) + ". " : ""}${esc(ag ? ag.name : aid)}</span>
-                ${state.mode === "pipeline" && idx > 0 ? `<button onclick="moveTarget(${idx}, -1)" title="前移">◀</button>` : ""}
-                ${state.mode === "pipeline" && idx < state.targetAgents.length - 1 ? `<button onclick="moveTarget(${idx}, 1)" title="后移">▶</button>` : ""}
-                <button onclick="removeTargetAt(${idx})" title="移除">✕</button>
-              </span>${arrow}
-            `;
-          }).join("") +
-          `<button class="btn btn-ghost btn-sm" onclick="state.targetAgents=[];renderPipelineBar();">清空</button>`;
+        const label = state.mode === "pipeline" ? "接力顺序：" : state.mode === "broadcast" ? "统一发放目标：" : "指定目标：";
+        const allBtn = state.mode === "broadcast"
+          ? `<button class="btn btn-sm btn-primary" onclick="selectAllHealthyTargets()">全选可用 Agent</button>`
+          : "";
+        if (!state.targetAgents.length) {
+          chain.innerHTML = `${allBtn}<span style="font-size:12px;color:var(--text-muted);">${label}点击下方 Agent 加入（留空则自动选择全部可用 Agent）</span>`;
+        } else {
+          chain.innerHTML = `${allBtn}<span style="font-size:12px;color:var(--text-secondary);">${label}</span>` +
+            state.targetAgents.map((aid, idx) => {
+              const ag = state.agents.find(x => x.id === aid);
+              const arrow = (state.mode === "pipeline" && idx < state.targetAgents.length - 1) ? `<span class="pipeline-arrow">→</span>` : "";
+              return `
+                <span class="pipeline-node">
+                  <span>${state.mode === "pipeline" ? (idx + 1) + ". " : ""}${esc(ag ? ag.name : aid)}</span>
+                  ${state.mode === "pipeline" && idx > 0 ? `<button onclick="moveTarget(${idx}, -1)" title="前移">◀</button>` : ""}
+                  ${state.mode === "pipeline" && idx < state.targetAgents.length - 1 ? `<button onclick="moveTarget(${idx}, 1)" title="后移">▶</button>` : ""}
+                  <button onclick="removeTargetAt(${idx})" title="移除">✕</button>
+                </span>${arrow}
+              `;
+            }).join("") +
+            `<button class="btn btn-ghost btn-sm" onclick="state.targetAgents=[];renderPipelineBar();">清空</button>`;
+        }
       }
 
       const picker = document.getElementById("pipelinePicker");
-      const enabled = state.agents.filter(a => a.enabled);
       picker.innerHTML = enabled.map(a => `
         <button class="btn btn-sm" onclick="addTargetAgent('${esc(a.id)}')">
           <span class="dot dot-${esc(a.health?.status || "unknown")}"></span>
@@ -2332,6 +2627,10 @@
         prompt: promptText,
         mode: state.mode,
         target_agents: [...state.targetAgents],
+        commander_agent: state.mode === "delegate" ? (state.commanderAgent || null) : null,
+        commander_synthesize: state.commanderSynthesize,
+        agent_models: { ...state.agentModels },
+        agent_threads: { ...state.agentThreads },
         session_id: state.activeSessionId,
         use_session_context: document.getElementById("chkContext").checked,
         decompose: document.getElementById("chkDecompose").checked,
@@ -2406,6 +2705,19 @@
 
             if (evt.type === "dispatch_started") {
               state.runningTaskId = evt.task_id;
+            } else if (evt.type === "commander_planning") {
+              const dagEl = liveTurn.querySelector("#liveDag");
+              if (dagEl) {
+                dagEl.innerHTML = `
+                  <div class="dag-strip-head">
+                    <div class="dag-strip-title">
+                      <span class="pulse-ring"></span>
+                      <span>总控指挥官 @${esc(evt.commander_id)} (${esc(evt.commander_name)}) 正在拆解任务并分配给团队成员...</span>
+                    </div>
+                    <span class="tag tag-accent">总控规划中</span>
+                  </div>
+                `;
+              }
             } else if (evt.type === "route_decided") {
               currentRoute = evt.route;
               const subtasks = currentRoute.subtasks || [];

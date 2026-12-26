@@ -383,6 +383,104 @@ class OmniAgentHubTests(unittest.TestCase):
         self.assertEqual(r_dirs.status_code, 200)
         self.assertEqual(Path(r_dirs.json()["current"]).resolve(), self.tmp_path.resolve())
 
+    def test_commander_delegate_models_threads_and_desktop_bind(self) -> None:
+        from omni_agent_hub.config import SettingsManager
+
+        class CommanderFakeExecutor(FakeExecutor):
+            async def run_agent(
+                self,
+                spec: AgentSpec,
+                prompt: str,
+                cwd: Optional[str] = None,
+                timeout: Optional[int] = None,
+                subtask_id: Optional[str] = None,
+                model: Optional[str] = None,
+                thread_id: Optional[str] = None,
+            ) -> AgentRunResult:
+                self.calls.append((spec.id, f"model={model}|thread={thread_id}|{prompt}"))
+                if subtask_id == "commander-plan":
+                    plan_json = (
+                        '{"reasoning": "分配编码给 codex，文案给 doubao", '
+                        '"subtasks": ['
+                        '{"id": "st-1", "title": "编写代码", "assigned_agent": "codex", "prompt": "实现模块", "depends_on": []},'
+                        '{"id": "st-2", "title": "撰写说明", "assigned_agent": "doubao", "prompt": "写中文文档", "depends_on": ["st-1"]}'
+                        ']}'
+                    )
+                    return AgentRunResult(
+                        agent_id=spec.id,
+                        agent_name=spec.name,
+                        subtask_id=subtask_id,
+                        transport_used=TransportKind.CLI,
+                        success=True,
+                        output=plan_json,
+                        duration_ms=8,
+                    )
+                return AgentRunResult(
+                    agent_id=spec.id,
+                    agent_name=spec.name,
+                    subtask_id=subtask_id,
+                    transport_used=TransportKind.CLI,
+                    success=True,
+                    output=f"[{spec.id}|m={model}|t={thread_id}] done",
+                    duration_ms=10,
+                )
+
+        executor = CommanderFakeExecutor()
+        app = create_app(
+            registry=self.registry,
+            executor=executor,
+            store=self.store,
+            settings_manager=SettingsManager(env_path=self.tmp_path / ".env"),
+        )
+        client = TestClient(app)
+
+        # 1. Commander Delegation mode (antigravity delegates to codex -> doubao, then synthesizes)
+        r_del = client.post(
+            "/api/dispatch",
+            json={
+                "prompt": "完成一个模块并输出中文文档",
+                "mode": "delegate",
+                "commander_agent": "antigravity",
+                "commander_synthesize": True,
+                "agent_models": {"codex": "o3", "antigravity": "pro"},
+                "agent_threads": {"codex": "__last__"},
+            },
+        )
+        self.assertEqual(r_del.status_code, 200)
+        data = r_del.json()
+        self.assertTrue(data["success"])
+        self.assertEqual(data["route"]["router_type"], "commander:antigravity")
+        self.assertEqual([r["agent_id"] for r in data["results"]], ["codex", "doubao", "antigravity"])
+        self.assertIn("m=o3|t=__last__", data["results"][0]["output"])
+
+        # 2. Per-agent models & persist default model
+        r_models = client.get("/api/agents/codex/models")
+        self.assertEqual(r_models.status_code, 200)
+        self.assertIn("o3", r_models.json()["models"])
+
+        r_set_m = client.post("/api/agents/codex/model", json={"default_model": "o3"})
+        self.assertEqual(r_set_m.status_code, 200)
+        self.assertEqual(r_set_m.json()["default_model"], "o3")
+
+        # 3. Per-agent threads
+        r_threads = client.get("/api/agents/codex/threads")
+        self.assertEqual(r_threads.status_code, 200)
+        self.assertTrue(any(t["thread_id"] == "__last__" for t in r_threads.json()))
+
+        # 4. Desktop window 1-click bind
+        r_bind = client.post(
+            "/api/desktop/bind",
+            json={
+                "id": "kimi-desktop",
+                "name": "Kimi 桌面版",
+                "process_name": "Kimi",
+                "exe_path": "C:\\Apps\\Kimi\\Kimi.exe",
+            },
+        )
+        self.assertEqual(r_bind.status_code, 200)
+        self.assertEqual(r_bind.json()["id"], "kimi-desktop")
+        self.assertTrue(r_bind.json()["prefers_desktop"])
+
 
 if __name__ == "__main__":
     unittest.main()
