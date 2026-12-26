@@ -386,42 +386,50 @@ class CLIAdapter(BaseAdapter):
             )
 
         effective_timeout = float(timeout if timeout is not None else transport.timeout_seconds)
+        resuming_via_subcommand = bool(
+            thread_id and not thread_id.startswith("omni:") and transport.resume_subcommand
+        )
+        effective_help_args = list(transport.help_args)
+        if resuming_via_subcommand and transport.subcommand and transport.resume_subcommand:
+            effective_help_args = [transport.subcommand, transport.resume_subcommand, "--help"]
+
         help_text = ""
-        if transport.help_args and (
+        if effective_help_args and (
             transport.optional_flags
             or transport.output_file_flag
             or transport.cwd_flag
             or transport.json_output_flag
+            or transport.model_flag
+            or resuming_via_subcommand
         ):
-            help_text = await self._get_help_text(exe, transport.help_args)
+            help_text = await self._get_help_text(exe, effective_help_args)
 
         cmd_args: List[str] = list(transport.args)
         if transport.subcommand:
             cmd_args.append(transport.subcommand)
+        if resuming_via_subcommand and transport.resume_subcommand:
+            cmd_args.append(transport.resume_subcommand)
 
-        # Native CLI thread resume (e.g. `codex exec resume <id>` or `opencode run -s <id>`)
-        resuming_via_subcommand = False
-        if thread_id and not thread_id.startswith("omni:"):
-            if transport.resume_subcommand:
-                cmd_args.append(transport.resume_subcommand)
-                if thread_id == "__last__":
-                    cmd_args.append("--last")
-                else:
-                    cmd_args.append(thread_id)
-                resuming_via_subcommand = True
-            elif transport.session_flag:
-                if thread_id == "__continue__":
-                    cmd_args.append("--continue")
-                else:
-                    cmd_args.extend([transport.session_flag, thread_id])
+        # Session flag for CLIs that use `-s <id>` / `--continue` (e.g. opencode)
+        if thread_id and not thread_id.startswith("omni:") and not resuming_via_subcommand and transport.session_flag:
+            if thread_id == "__continue__":
+                cmd_args.append("--continue")
+            else:
+                cmd_args.extend([transport.session_flag, thread_id])
 
         injected_flags: List[str] = []
         for token, flags in transport.optional_flags.items():
-            if resuming_via_subcommand and token in ("--ephemeral", "--sandbox"):
+            if resuming_via_subcommand and token in ("--ephemeral", "--sandbox", "--color"):
                 continue
             if token in help_text:
                 cmd_args.extend(flags)
                 injected_flags.append(token)
+
+        if resuming_via_subcommand and thread_id == "__last__":
+            if "--all" in help_text:
+                cmd_args.append("--all")
+                injected_flags.append("--all")
+            cmd_args.append("--last")
 
         effective_model = (model or spec.default_model or "").strip()
         if effective_model and transport.model_flag:
@@ -433,7 +441,7 @@ class CLIAdapter(BaseAdapter):
             if not help_text or transport.json_output_flag in help_text:
                 cmd_args.append(transport.json_output_flag)
 
-        if transport.cwd_flag and cwd:
+        if transport.cwd_flag and cwd and not resuming_via_subcommand:
             if not help_text or transport.cwd_flag in help_text:
                 cmd_args.extend([transport.cwd_flag, cwd])
 
@@ -444,6 +452,10 @@ class CLIAdapter(BaseAdapter):
                 os.close(fd)
                 temp_output_path = Path(tmp_name)
                 cmd_args.extend([transport.output_file_flag, str(temp_output_path)])
+
+        # Positional [SESSION_ID] goes AFTER [OPTIONS] for `codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]`
+        if resuming_via_subcommand and thread_id and thread_id != "__last__":
+            cmd_args.append(thread_id)
 
         stdin_text: Optional[str] = None
         prompt_mode = (transport.prompt_mode or "stdin").lower()

@@ -200,6 +200,8 @@ async def _find_running_window(app_name: Optional[str], title_pattern: Optional[
 
     ps_script = r"""
 $ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $appName = $env:OMNI_UIA_APP
 $pattern = $env:OMNI_UIA_PATTERN
 $procs = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 }
@@ -362,6 +364,8 @@ class DesktopUIAAdapter(BaseAdapter):
 
         ps_script = r"""
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
@@ -632,6 +636,8 @@ async def focus_or_launch_desktop_app(
 
     ps_focus = r"""
 $ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;

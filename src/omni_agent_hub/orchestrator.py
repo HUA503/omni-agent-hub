@@ -464,12 +464,27 @@ class Orchestrator:
                 },
             )
 
+            async def _on_fb_chunk(piece: str, _cid: str = cand.id) -> None:
+                await self._emit(
+                    on_event,
+                    {
+                        "type": "subtask_chunk",
+                        "task_id": task_id,
+                        "subtask_id": subtask.id,
+                        "agent_id": _cid,
+                        "chunk": piece,
+                    },
+                )
+
             attempt = await self._invoke_agent(
                 spec_id=cand.id,
                 prompt=effective_prompt,
                 cwd=request.cwd,
                 timeout=request.timeout_seconds,
                 subtask_id=subtask.id,
+                model=request.agent_models.get(cand.id),
+                thread_id=request.agent_threads.get(cand.id),
+                on_chunk=_on_fb_chunk if on_event is not None else None,
             )
             fallback_log.extend(attempt.fallback_attempts)
 

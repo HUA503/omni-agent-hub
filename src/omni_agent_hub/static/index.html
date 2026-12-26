@@ -2120,10 +2120,10 @@
         opencode_native: "OpenCode",
         omni_hub: "Hub 历史",
       };
-      box.innerHTML = threads.map(t => {
+      box.innerHTML = threads.map((t, idx) => {
         const isSel = t.thread_id === activeTid;
         return `
-          <div style="padding:6px 8px;border-radius:6px;border:1px solid ${isSel ? "var(--accent)" : "var(--border-hairline)"};background:${isSel ? "var(--accent-soft)" : "var(--bg-rail)"};margin-bottom:5px;cursor:pointer;" onclick="toggleAgentThread('${esc(agentId)}', '${esc(t.thread_id)}', '${esc(t.title).replace(/'/g, "\\'")}')">
+          <div style="padding:6px 8px;border-radius:6px;border:1px solid ${isSel ? "var(--accent)" : "var(--border-hairline)"};background:${isSel ? "var(--accent-soft)" : "var(--bg-rail)"};margin-bottom:5px;cursor:pointer;" onclick="toggleAgentThreadByIndex('${esc(agentId)}', ${idx})">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
               <span style="font-size:12px;font-weight:500;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(t.title)}</span>
               <span class="tag ${isSel ? "tag-accent" : ""}" style="flex-shrink:0;">${isSel ? "已选中" : esc(sourceLabels[t.source] || t.source)}</span>
@@ -2132,6 +2132,12 @@
           </div>
         `;
       }).join("");
+    }
+
+    function toggleAgentThreadByIndex(agentId, idx) {
+      const t = (state.threadCache[agentId] || [])[idx];
+      if (!t) return;
+      toggleAgentThread(agentId, t.thread_id, t.title);
     }
 
     function toggleAgentThread(agentId, threadId, title) {
@@ -3279,14 +3285,21 @@
 
       const list = document.getElementById("dirList");
       const rows = [];
+      window._dirChoices = [];
       if (data.parent) {
-        rows.push(`<div class="dir-item mono" onclick="browseDir('${esc(data.parent).replace(/\\/g, "\\\\")}')">.. (返回上一级)</div>`);
+        const pIdx = window._dirChoices.push(data.parent) - 1;
+        rows.push(`<div class="dir-item mono" onclick="browseDirByIndex(${pIdx})">.. (返回上一级)</div>`);
       }
       (data.dirs || []).forEach(d => {
-        const safePath = d.path.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-        rows.push(`<div class="dir-item" onclick="browseDir('${safePath}')"><svg class="ico" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span>${esc(d.name)}</span></div>`);
+        const dIdx = window._dirChoices.push(d.path) - 1;
+        rows.push(`<div class="dir-item" onclick="browseDirByIndex(${dIdx})"><svg class="ico" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span>${esc(d.name)}</span></div>`);
       });
       list.innerHTML = rows.join("") || `<div style="padding:12px;color:var(--text-muted);font-size:12px;">该目录下无子文件夹</div>`;
+    }
+
+    function browseDirByIndex(idx) {
+      const target = (window._dirChoices || [])[idx];
+      if (target) browseDir(target);
     }
 
     async function confirmCwd() {
@@ -3482,7 +3495,7 @@
         e.preventDefault();
         openPalette();
       } else if (e.key === "Escape") {
-        closeModal("paletteModal");
+        document.querySelectorAll(".modal-backdrop.open").forEach(m => m.classList.remove("open"));
       }
     });
 

@@ -40,6 +40,8 @@ async def list_running_desktop_windows(registry: AgentRegistry) -> List[DesktopW
 
     ps_script = r"""
 $ErrorActionPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $items = @()
 $procs = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle }
 foreach ($p in $procs) {
