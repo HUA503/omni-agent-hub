@@ -60,7 +60,7 @@ flowchart TD
 需要 Python 3.11+：
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/HUA503/omni-agent-hub.git
 cd omni-agent-hub
 pip install -e .
 ```
