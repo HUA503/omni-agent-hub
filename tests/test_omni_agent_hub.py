@@ -308,6 +308,81 @@ class OmniAgentHubTests(unittest.TestCase):
         self.assertEqual(r_hist.status_code, 200)
         self.assertGreaterEqual(len(r_hist.json()), 1)
 
+    def test_web_first_endpoints_sessions_sse_settings_and_dirs(self) -> None:
+        from omni_agent_hub.config import SettingsManager
+
+        executor = FakeExecutor()
+        settings_mgr = SettingsManager(env_path=self.tmp_path / ".env")
+        app = create_app(
+            registry=self.registry,
+            executor=executor,
+            store=self.store,
+            settings_manager=settings_mgr,
+        )
+        client = TestClient(app)
+
+        # 1. Sessions CRUD
+        r_sess = client.post("/api/sessions", json={"title": "Web 测试会话"})
+        self.assertEqual(r_sess.status_code, 200)
+        sid = r_sess.json()["session_id"]
+
+        # 2. SSE Streaming Dispatch (turn 1)
+        with client.stream(
+            "POST",
+            "/api/dispatch/stream",
+            json={
+                "prompt": "@codex 写一个 hello 函数",
+                "mode": "direct",
+                "session_id": sid,
+                "use_session_context": True,
+            },
+        ) as stream_res:
+            self.assertEqual(stream_res.status_code, 200)
+            body = "".join(stream_res.iter_text())
+        self.assertIn("dispatch_started", body)
+        self.assertIn("route_decided", body)
+        self.assertIn("subtask_finished", body)
+        self.assertIn("dispatch_completed", body)
+
+        # 3. Turn 2 verifies multi-turn session context is injected into prompt
+        r_turn2 = client.post(
+            "/api/dispatch",
+            json={
+                "prompt": "@codex 给刚才的函数加上类型注解",
+                "mode": "direct",
+                "session_id": sid,
+                "use_session_context": True,
+            },
+        )
+        self.assertEqual(r_turn2.status_code, 200)
+        self.assertIn("写一个 hello 函数", executor.calls[-1][1])
+
+        # Verify session detail holds both turns
+        r_detail = client.get(f"/api/sessions/{sid}")
+        self.assertEqual(r_detail.status_code, 200)
+        self.assertEqual(len(r_detail.json()["dispatches"]), 2)
+
+        # 4. Single-agent probe, toggle, and prefer-desktop
+        r_probe = client.post("/api/agents/doubao/probe")
+        self.assertEqual(r_probe.status_code, 200)
+        r_pref = client.post("/api/agents/doubao/prefer-desktop", json={"prefer_desktop": True})
+        self.assertEqual(r_pref.status_code, 200)
+        self.assertTrue(r_pref.json()["prefers_desktop"])
+        r_toggle = client.post("/api/agents/ollama/toggle", json={"enabled": False})
+        self.assertEqual(r_toggle.status_code, 200)
+        self.assertFalse(r_toggle.json()["enabled"])
+
+        # 5. Settings GET & PUT
+        r_set = client.put("/api/settings", json={"values": {"DOUBAO_MODEL": "doubao-pro-test"}})
+        self.assertEqual(r_set.status_code, 200)
+        items = {i["key"]: i for i in r_set.json()["items"]}
+        self.assertEqual(items["DOUBAO_MODEL"]["value_preview"], "doubao-pro-test")
+
+        # 6. Directory picker
+        r_dirs = client.get("/api/fs/dirs", params={"path": str(self.tmp_path)})
+        self.assertEqual(r_dirs.status_code, 200)
+        self.assertEqual(Path(r_dirs.json()["current"]).resolve(), self.tmp_path.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

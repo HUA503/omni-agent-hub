@@ -1,9 +1,10 @@
-"""Multi-agent orchestration engine with DAG scheduling, context injection, and resilient fallback."""
+"""Multi-agent orchestration engine with DAG scheduling, session memory, cancellation, and resilient fallback."""
 
 from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set
@@ -44,6 +45,19 @@ class Orchestrator:
         self._health_cache: Dict[str, AgentHealth] = {}
         self._health_cache_ts: float = 0.0
         self._health_lock = asyncio.Lock()
+        self._active_tasks: Dict[str, asyncio.Task[Any]] = {}
+
+    def register_task(self, task_id: str, task: asyncio.Task[Any]) -> None:
+        """Pre-register an asyncio.Task for cancellation tracking before dispatch begins."""
+        self._active_tasks[task_id] = task
+
+    def cancel_task(self, task_id: str) -> bool:
+        """Cancel an active in-flight dispatch task by task_id."""
+        task = self._active_tasks.get(task_id)
+        if task is not None and not task.done():
+            task.cancel()
+            return True
+        return False
 
     async def get_health_map(self, force_refresh: bool = False) -> Dict[str, AgentHealth]:
         """Return cached agent health map or run a fresh probe_all when cache is expired."""
@@ -77,89 +91,199 @@ class Orchestrator:
     def invalidate_health_cache(self) -> None:
         self._health_cache_ts = 0.0
 
+    def _resolve_effective_cwd(self, request: TaskRequest) -> Optional[str]:
+        """Resolve working directory from request.cwd -> session.cwd -> OMNI_DEFAULT_CWD."""
+        cwd = (request.cwd or "").strip() or None
+        if not cwd and request.session_id:
+            try:
+                session = self.store.get_session_summary(request.session_id)
+                if session and session.cwd:
+                    cwd = session.cwd.strip() or None
+            except Exception:
+                pass
+        if not cwd:
+            env_cwd = (os.environ.get("OMNI_DEFAULT_CWD") or "").strip()
+            cwd = env_cwd or None
+        return cwd
+
+    def _build_session_context(self, request: TaskRequest, max_chars: int = 4000) -> str:
+        """Build a compact multi-turn session context block from the last 3 turns."""
+        if not request.session_id or not request.use_session_context:
+            return ""
+        try:
+            # Fetch recent dispatches in the session and keep the last 3 turns
+            dispatches = self.store.list_session_dispatches(request.session_id, limit=50)
+        except Exception:
+            return ""
+
+        recent = dispatches[-3:]
+        if not recent:
+            return ""
+
+        per_turn_budget = max(800, (max_chars - 120) // len(recent))
+        user_budget = max(250, int(per_turn_budget * 0.35))
+        reply_budget = max(450, per_turn_budget - user_budget)
+
+        turn_blocks: List[str] = []
+        for idx, item in enumerate(recent, 1):
+            user_text = (item.prompt or "").strip()
+            if len(user_text) > user_budget:
+                user_text = user_text[:user_budget] + "…"
+
+            reply_text = (item.summary or "").strip()
+            if not reply_text and item.results:
+                reply_text = "\n".join(
+                    f"[{r.agent_name}]: {(r.output or r.error or '').strip()}"
+                    for r in item.results
+                ).strip()
+            if len(reply_text) > reply_budget:
+                reply_text = reply_text[:reply_budget] + "…"
+
+            turn_blocks.append(f"[Turn {idx}]\nUser: {user_text}\nAssistant: {reply_text}")
+
+        joined = "\n\n".join(turn_blocks)
+        if len(joined) > max_chars:
+            joined = joined[-max_chars:]
+        return f"### 会话历史上下文 (Recent Session Context)\n{joined}"
+
     async def dispatch(
         self,
         request: TaskRequest,
         health_map: Optional[Dict[str, AgentHealth]] = None,
         on_event: Optional[Callable[[Dict[str, Any]], Any]] = None,
+        task_id: Optional[str] = None,
     ) -> DispatchResult:
         """Route and execute a TaskRequest end-to-end, persisting the DispatchResult."""
         started = time.monotonic()
-        task_id = f"task-{uuid.uuid4().hex[:10]}"
+        resolved_task_id = task_id or f"task-{uuid.uuid4().hex[:10]}"
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._active_tasks[resolved_task_id] = current_task
 
-        await self._emit(
-            on_event,
-            {
-                "type": "dispatch_started",
-                "task_id": task_id,
-                "prompt": request.prompt,
-                "mode": request.mode.value,
-            },
-        )
-
-        resolved_health = health_map if health_map is not None else await self.get_health_map()
-        route = await asyncio.to_thread(self.router.route, request, resolved_health)
-
-        await self._emit(
-            on_event,
-            {
-                "type": "route_decided",
-                "task_id": task_id,
-                "route": route.model_dump(mode="json"),
-            },
-        )
-
-        results_by_subtask = await self._execute_dag(
-            task_id=task_id,
-            request=request,
-            route=route,
-            health_map=resolved_health,
-            on_event=on_event,
-        )
-
-        ordered_results: List[AgentRunResult] = [
-            results_by_subtask[st.id]
-            for st in route.subtasks
-            if st.id in results_by_subtask
-        ]
-
-        if not ordered_results:
-            overall_success = False
-        elif route.mode == ExecutionMode.BROADCAST:
-            overall_success = any(r.success for r in ordered_results)
-        else:
-            overall_success = all(r.success for r in ordered_results)
-
-        summary = self._synthesize_summary(route, ordered_results)
-        duration_ms = int((time.monotonic() - started) * 1000)
-
-        dispatch_result = DispatchResult(
-            task_id=task_id,
-            prompt=request.prompt,
-            mode=route.mode,
-            route=route,
-            results=ordered_results,
-            summary=summary,
-            success=overall_success,
-            duration_ms=duration_ms,
-        )
+        effective_cwd = self._resolve_effective_cwd(request)
+        effective_request = request.model_copy(update={"cwd": effective_cwd})
+        session_context = self._build_session_context(effective_request)
+        route: Optional[RouteDecision] = None
 
         try:
-            self.store.save_dispatch(dispatch_result)
-        except Exception:
-            pass
+            await self._emit(
+                on_event,
+                {
+                    "type": "dispatch_started",
+                    "task_id": resolved_task_id,
+                    "session_id": request.session_id,
+                    "prompt": request.prompt,
+                    "mode": request.mode.value,
+                    "cwd": effective_cwd,
+                },
+            )
 
-        await self._emit(
-            on_event,
-            {
-                "type": "dispatch_completed",
-                "task_id": task_id,
-                "success": dispatch_result.success,
-                "duration_ms": dispatch_result.duration_ms,
-            },
-        )
+            resolved_health = (
+                health_map if health_map is not None else await self.get_health_map()
+            )
+            route = await asyncio.to_thread(
+                self.router.route, effective_request, resolved_health
+            )
 
-        return dispatch_result
+            await self._emit(
+                on_event,
+                {
+                    "type": "route_decided",
+                    "task_id": resolved_task_id,
+                    "route": route.model_dump(mode="json"),
+                },
+            )
+
+            results_by_subtask = await self._execute_dag(
+                task_id=resolved_task_id,
+                request=effective_request,
+                route=route,
+                health_map=resolved_health,
+                session_context=session_context,
+                on_event=on_event,
+            )
+
+            ordered_results: List[AgentRunResult] = [
+                results_by_subtask[st.id]
+                for st in route.subtasks
+                if st.id in results_by_subtask
+            ]
+
+            if not ordered_results:
+                overall_success = False
+            elif route.mode == ExecutionMode.BROADCAST:
+                overall_success = any(r.success for r in ordered_results)
+            else:
+                overall_success = all(r.success for r in ordered_results)
+
+            summary = self._synthesize_summary(route, ordered_results)
+            duration_ms = int((time.monotonic() - started) * 1000)
+
+            dispatch_result = DispatchResult(
+                task_id=resolved_task_id,
+                session_id=request.session_id,
+                prompt=request.prompt,
+                mode=route.mode,
+                route=route,
+                results=ordered_results,
+                summary=summary,
+                success=overall_success,
+                duration_ms=duration_ms,
+            )
+
+            try:
+                self.store.save_dispatch(dispatch_result, auto_title_prompt=request.prompt)
+            except Exception:
+                pass
+
+            await self._emit(
+                on_event,
+                {
+                    "type": "dispatch_completed",
+                    "task_id": resolved_task_id,
+                    "session_id": request.session_id,
+                    "success": dispatch_result.success,
+                    "duration_ms": dispatch_result.duration_ms,
+                    "dispatch": dispatch_result.model_dump(mode="json"),
+                },
+            )
+
+            return dispatch_result
+
+        except asyncio.CancelledError:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            fallback_route = route or RouteDecision(
+                mode=request.mode,
+                selected_agents=list(request.target_agents),
+                subtasks=[],
+                reasoning="Task cancelled before routing completed.",
+                router_type="cancelled",
+            )
+            cancelled_result = DispatchResult(
+                task_id=resolved_task_id,
+                session_id=request.session_id,
+                prompt=request.prompt,
+                mode=fallback_route.mode,
+                route=fallback_route,
+                results=[],
+                summary="任务已取消 (Cancelled).",
+                success=False,
+                duration_ms=duration_ms,
+            )
+            await self._emit(
+                on_event,
+                {
+                    "type": "dispatch_cancelled",
+                    "task_id": resolved_task_id,
+                    "session_id": request.session_id,
+                    "duration_ms": duration_ms,
+                },
+            )
+            return cancelled_result
+        finally:
+            existing = self._active_tasks.get(resolved_task_id)
+            if existing is current_task or (existing is not None and existing.done()):
+                self._active_tasks.pop(resolved_task_id, None)
 
     async def _execute_dag(
         self,
@@ -167,6 +291,7 @@ class Orchestrator:
         request: TaskRequest,
         route: RouteDecision,
         health_map: Dict[str, AgentHealth],
+        session_context: str,
         on_event: Optional[Callable[[Dict[str, Any]], Any]],
     ) -> Dict[str, AgentRunResult]:
         pending: Dict[str, SubTask] = {st.id: st for st in route.subtasks}
@@ -189,6 +314,7 @@ class Orchestrator:
                     request=request,
                     completed=completed,
                     health_map=health_map,
+                    session_context=session_context,
                     on_event=on_event,
                 )
                 for st in ready
@@ -207,19 +333,37 @@ class Orchestrator:
         request: TaskRequest,
         completed: Dict[str, AgentRunResult],
         health_map: Dict[str, AgentHealth],
+        session_context: str,
         on_event: Optional[Callable[[Dict[str, Any]], Any]],
     ) -> AgentRunResult:
-        effective_prompt = self._build_subtask_prompt(subtask, completed)
+        effective_prompt = self._build_subtask_prompt(
+            subtask,
+            completed,
+            session_context=session_context,
+        )
         spec = self.registry.get(subtask.assigned_agent)
 
         if spec is None:
-            return AgentRunResult(
+            missing_result = AgentRunResult(
                 agent_id=subtask.assigned_agent,
                 agent_name=subtask.assigned_agent,
                 subtask_id=subtask.id,
                 success=False,
                 error=f"Agent '{subtask.assigned_agent}' not found in registry.",
             )
+            await self._emit(
+                on_event,
+                {
+                    "type": "subtask_finished",
+                    "task_id": task_id,
+                    "subtask_id": subtask.id,
+                    "agent_id": missing_result.agent_id,
+                    "success": False,
+                    "duration_ms": 0,
+                    "result": missing_result.model_dump(mode="json"),
+                },
+            )
+            return missing_result
 
         await self._emit(
             on_event,
@@ -251,6 +395,7 @@ class Orchestrator:
                     "agent_id": primary_result.agent_id,
                     "success": primary_result.success,
                     "duration_ms": primary_result.duration_ms,
+                    "result": primary_result.model_dump(mode="json"),
                 },
             )
             return primary_result
@@ -321,6 +466,7 @@ class Orchestrator:
                 "success": final_result.success,
                 "duration_ms": final_result.duration_ms,
                 "fallback_attempts": final_result.fallback_attempts,
+                "result": final_result.model_dump(mode="json"),
             },
         )
         return final_result
@@ -350,6 +496,8 @@ class Orchestrator:
                 timeout=timeout,
                 subtask_id=subtask_id,
             )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             return AgentRunResult(
                 agent_id=spec.id,
@@ -363,29 +511,41 @@ class Orchestrator:
     def _build_subtask_prompt(
         subtask: SubTask,
         completed: Dict[str, AgentRunResult],
+        session_context: str = "",
     ) -> str:
-        if not subtask.depends_on:
+        context_blocks: List[str] = []
+        if subtask.depends_on:
+            for dep_id in subtask.depends_on:
+                dep_res = completed.get(dep_id)
+                if dep_res is None:
+                    continue
+                body = (
+                    dep_res.output.strip()
+                    if dep_res.success
+                    else f"[Failed: {dep_res.error}]"
+                )
+                if len(body) > 12000:
+                    body = body[:12000] + "\n...[truncated]"
+                context_blocks.append(
+                    f"### Context from `{dep_id}` ({dep_res.agent_name})\n{body}"
+                )
+
+        if not session_context and not context_blocks:
             return subtask.prompt
 
-        context_blocks: List[str] = []
-        for dep_id in subtask.depends_on:
-            dep_res = completed.get(dep_id)
-            if dep_res is None:
-                continue
-            body = dep_res.output.strip() if dep_res.success else f"[Failed: {dep_res.error}]"
-            if len(body) > 12000:
-                body = body[:12000] + "\n...[truncated]"
-            context_blocks.append(
-                f"### Context from `{dep_id}` ({dep_res.agent_name})\n{body}"
+        sections: List[str] = []
+        if session_context:
+            sections.append(session_context)
+        if context_blocks:
+            joined_deps = "\n\n".join(context_blocks)
+            sections.append(
+                "以下是前置步骤的产出结果，请在此基础上继续完成当前任务：\n\n"
+                f"{joined_deps}"
             )
 
-        if not context_blocks:
-            return subtask.prompt
-
-        joined = "\n\n".join(context_blocks)
+        prefix = "\n\n".join(sections)
         return (
-            "以下是前置步骤的产出结果，请在此基础上继续完成当前任务：\n\n"
-            f"{joined}\n\n"
+            f"{prefix}\n\n"
             "---\n"
             f"### 当前任务 ({subtask.title})\n"
             f"{subtask.prompt}"

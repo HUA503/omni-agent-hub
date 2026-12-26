@@ -121,6 +121,8 @@ class TaskRequest(BaseModel):
     prompt: str
     mode: ExecutionMode = ExecutionMode.AUTO
     target_agents: List[str] = Field(default_factory=list)
+    session_id: Optional[str] = None
+    use_session_context: bool = True
     cwd: Optional[str] = None
     timeout_seconds: int = 180
     allow_fallback: bool = True
@@ -160,6 +162,7 @@ class AgentRunResult(BaseModel):
 
 class DispatchResult(BaseModel):
     task_id: str
+    session_id: Optional[str] = None
     prompt: str
     mode: ExecutionMode
     route: RouteDecision
@@ -168,3 +171,40 @@ class DispatchResult(BaseModel):
     success: bool = False
     created_at: str = Field(default_factory=utc_now_iso)
     duration_ms: int = 0
+
+
+class SessionSummary(BaseModel):
+    session_id: str
+    title: str
+    cwd: Optional[str] = None
+    task_count: int = 0
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class SessionCreateRequest(BaseModel):
+    title: Optional[str] = None
+    cwd: Optional[str] = None
+
+
+class SessionUpdateRequest(BaseModel):
+    title: Optional[str] = None
+    cwd: Optional[str] = None
+
+
+class SessionDetail(BaseModel):
+    session: SessionSummary
+    dispatches: List[DispatchResult] = Field(default_factory=list)
+
+
+class SettingItem(BaseModel):
+    key: str
+    label: str
+    description: str = ""
+    is_secret: bool = False
+    is_set: bool = False
+    value_preview: str = ""
+
+
+class SettingsUpdateRequest(BaseModel):
+    values: Dict[str, Optional[str]] = Field(default_factory=dict)

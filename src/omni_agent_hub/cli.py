@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import webbrowser
 from typing import List, Optional, Tuple
 
 import click
@@ -457,9 +459,17 @@ def history(limit: int) -> None:
 @main.command()
 @click.option("--host", default="127.0.0.1", show_default=True, help="Bind host.")
 @click.option("--port", default=8765, show_default=True, type=int, help="Bind port.")
-def serve(host: str, port: int) -> None:
+@click.option(
+    "--open/--no-open",
+    "open_browser",
+    default=False,
+    show_default=True,
+    help="Open the Web Console in the default browser after startup.",
+)
+def serve(host: str, port: int, open_browser: bool) -> None:
     """Launch the Omni Agent Hub FastAPI + Web UI server."""
-    url = f"http://{host}:{port}"
+    browser_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    url = f"http://{browser_host}:{port}"
     console.print(
         Panel(
             f"[bold green]Omni Agent Hub Web UI & API 已启动[/bold green]\n"
@@ -469,6 +479,10 @@ def serve(host: str, port: int) -> None:
             border_style="green",
         )
     )
+    if open_browser:
+        timer = threading.Timer(1.0, lambda: webbrowser.open(url))
+        timer.daemon = True
+        timer.start()
     uvicorn.run("omni_agent_hub.server:app", host=host, port=port, reload=False)
 
 

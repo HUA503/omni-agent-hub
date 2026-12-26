@@ -1,19 +1,20 @@
-"""SQLite persistence layer for task dispatch history and agent health snapshots."""
+"""SQLite persistence layer for sessions, task dispatch history, and agent health snapshots."""
 
 from __future__ import annotations
 
 import sqlite3
 import threading
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional
 
 from .config import DEFAULT_DB_PATH
-from .models import AgentHealth, DispatchResult
+from .models import AgentHealth, DispatchResult, SessionDetail, SessionSummary, utc_now_iso
 
 
 class TaskStore:
-    """Thread-safe SQLite store for dispatch results and health snapshots."""
+    """Thread-safe SQLite store for sessions, dispatch results, and health snapshots."""
 
     def __init__(self, db_path: Path = DEFAULT_DB_PATH) -> None:
         self.db_path = Path(db_path)
@@ -35,8 +36,26 @@ class TaskStore:
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    session_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    cwd TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_sessions_updated_at
+                ON sessions (updated_at DESC)
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS tasks (
                     task_id TEXT PRIMARY KEY,
+                    session_id TEXT,
                     prompt TEXT NOT NULL,
                     mode TEXT NOT NULL,
                     success INTEGER NOT NULL,
@@ -47,10 +66,24 @@ class TaskStore:
                 )
                 """
             )
+            # Smooth schema migration for existing DBs created before session_id existed
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            if "session_id" not in cols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN session_id TEXT")
+
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_tasks_created_at
                 ON tasks (created_at DESC)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_tasks_session_id
+                ON tasks (session_id, created_at ASC)
                 """
             )
             conn.execute(
@@ -73,18 +106,185 @@ class TaskStore:
                 """
             )
 
-    def save_dispatch(self, result: DispatchResult) -> None:
-        payload_json = result.model_dump_json()
+    # --- Sessions CRUD ---
+
+    def create_session(
+        self,
+        title: Optional[str] = None,
+        cwd: Optional[str] = None,
+        session_id: Optional[str] = None,
+    ) -> SessionSummary:
+        sid = session_id or f"sess-{uuid.uuid4().hex[:10]}"
+        now = utc_now_iso()
+        clean_title = (title or "").strip() or "新会话"
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
+                INSERT OR IGNORE INTO sessions (session_id, title, cwd, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (sid, clean_title, cwd, now, now),
+            )
+        return self.get_session_summary(sid) or SessionSummary(
+            session_id=sid,
+            title=clean_title,
+            cwd=cwd,
+            task_count=0,
+            created_at=now,
+            updated_at=now,
+        )
+
+    def get_session_summary(self, session_id: str) -> Optional[SessionSummary]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT s.session_id, s.title, s.cwd, s.created_at, s.updated_at,
+                       COUNT(t.task_id) AS task_count
+                FROM sessions s
+                LEFT JOIN tasks t ON t.session_id = s.session_id
+                WHERE s.session_id = ?
+                GROUP BY s.session_id
+                """,
+                (session_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return SessionSummary(
+            session_id=row["session_id"],
+            title=row["title"],
+            cwd=row["cwd"],
+            task_count=int(row["task_count"] or 0),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def list_sessions(self, limit: int = 50) -> List[SessionSummary]:
+        safe_limit = max(1, int(limit))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.session_id, s.title, s.cwd, s.created_at, s.updated_at,
+                       COUNT(t.task_id) AS task_count
+                FROM sessions s
+                LEFT JOIN tasks t ON t.session_id = s.session_id
+                GROUP BY s.session_id
+                ORDER BY s.updated_at DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+        return [
+            SessionSummary(
+                session_id=r["session_id"],
+                title=r["title"],
+                cwd=r["cwd"],
+                task_count=int(r["task_count"] or 0),
+                created_at=r["created_at"],
+                updated_at=r["updated_at"],
+            )
+            for r in rows
+        ]
+
+    def update_session(
+        self,
+        session_id: str,
+        title: Optional[str] = None,
+        cwd: Optional[str] = None,
+    ) -> Optional[SessionSummary]:
+        existing = self.get_session_summary(session_id)
+        if existing is None:
+            return None
+        new_title = title.strip() if (title is not None and title.strip()) else existing.title
+        new_cwd = cwd if cwd is not None else existing.cwd
+        now = utc_now_iso()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE sessions
+                SET title = ?, cwd = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (new_title, new_cwd, now, session_id),
+            )
+        return self.get_session_summary(session_id)
+
+    def delete_session(self, session_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM tasks WHERE session_id = ?", (session_id,))
+            cur = conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+            return cur.rowcount > 0
+
+    def get_session_detail(self, session_id: str) -> Optional[SessionDetail]:
+        summary = self.get_session_summary(session_id)
+        if summary is None:
+            return None
+        dispatches = self.list_session_dispatches(session_id)
+        return SessionDetail(session=summary, dispatches=dispatches)
+
+    def list_session_dispatches(self, session_id: str, limit: int = 100) -> List[DispatchResult]:
+        safe_limit = max(1, int(limit))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT payload_json
+                FROM tasks
+                WHERE session_id = ?
+                ORDER BY created_at ASC
+                LIMIT ?
+                """,
+                (session_id, safe_limit),
+            ).fetchall()
+        items: List[DispatchResult] = []
+        for row in rows:
+            try:
+                items.append(DispatchResult.model_validate_json(row["payload_json"]))
+            except Exception:
+                continue
+        return items
+
+    # --- Tasks CRUD ---
+
+    def save_dispatch(self, result: DispatchResult, auto_title_prompt: Optional[str] = None) -> None:
+        payload_json = result.model_dump_json()
+        now = utc_now_iso()
+        with self._lock, self._connect() as conn:
+            if result.session_id:
+                row = conn.execute(
+                    "SELECT title FROM sessions WHERE session_id = ?",
+                    (result.session_id,),
+                ).fetchone()
+                raw_title = (auto_title_prompt or result.prompt or "").strip().replace("\n", " ")
+                derived_title = (raw_title[:36] + "…") if len(raw_title) > 36 else (raw_title or "新会话")
+                if row is None:
+                    conn.execute(
+                        """
+                        INSERT INTO sessions (session_id, title, cwd, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (result.session_id, derived_title, None, now, now),
+                    )
+                else:
+                    if row["title"] in ("新会话", "New Session", ""):
+                        conn.execute(
+                            "UPDATE sessions SET title = ?, updated_at = ? WHERE session_id = ?",
+                            (derived_title, now, result.session_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE sessions SET updated_at = ? WHERE session_id = ?",
+                            (now, result.session_id),
+                        )
+
+            conn.execute(
+                """
                 INSERT OR REPLACE INTO tasks (
-                    task_id, prompt, mode, success, summary,
+                    task_id, session_id, prompt, mode, success, summary,
                     duration_ms, created_at, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     result.task_id,
+                    result.session_id,
                     result.prompt,
                     result.mode.value,
                     1 if result.success else 0,
@@ -105,6 +305,11 @@ class TaskStore:
             return None
         return DispatchResult.model_validate_json(row["payload_json"])
 
+    def delete_dispatch(self, task_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
+            return cur.rowcount > 0
+
     def list_dispatches(self, limit: int = 30) -> List[DispatchResult]:
         safe_limit = max(1, int(limit))
         with self._lock, self._connect() as conn:
@@ -124,6 +329,8 @@ class TaskStore:
             except Exception:
                 continue
         return results
+
+    # --- Health Snapshots ---
 
     def save_health(self, health_list: List[AgentHealth]) -> None:
         if not health_list:
