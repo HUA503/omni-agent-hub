@@ -1,0 +1,293 @@
+# Built-in Agent Definitions for Omni Agent Hub
+# Each agent defines a multi-transport fallback chain so updates to any CLI, API, or UI
+# won't break orchestration. Users can override or add new agents in ~/.omni-agent-hub/agents.yaml.
+
+agents:
+  - id: codex
+    name: OpenAI Codex
+    aliases: ["codex", "openai-codex", "代码代理"]
+    description: OpenAI Codex 本地编程 Agent，擅长代码生成、重构、调试、代码审查与终端工程任务。
+    enabled: true
+    priority: 10
+    capabilities:
+      - coding
+      - refactor
+      - debugging
+      - code_review
+      - terminal
+      - testing
+    keywords:
+      - codex
+      - 代码
+      - 写代码
+      - 重构
+      - 调试
+      - debug
+      - bug
+      - 修复
+      - 单元测试
+      - pytest
+      - git
+      - refactor
+      - implement
+      - code review
+      - python
+      - typescript
+      - rust
+      - go
+    transports:
+      - kind: cli
+        priority: 10
+        command: codex
+        fallback_commands: ["codex.cmd", "codex.exe"]
+        subcommand: exec
+        prompt_mode: stdin
+        version_args: ["--version"]
+        help_args: ["exec", "--help"]
+        optional_flags:
+          "--skip-git-repo-check": ["--skip-git-repo-check"]
+          "--ephemeral": ["--ephemeral"]
+          "--sandbox": ["--sandbox", "workspace-write"]
+          "--color": ["--color", "never"]
+        output_file_flag: "-o"
+        cwd_flag: "-C"
+        timeout_seconds: 240
+
+  - id: antigravity
+    name: Antigravity (反重力)
+    aliases: ["反重力", "agy", "antigravity", "gravity"]
+    description: Google Antigravity 全能智能体，擅长复杂任务规划、多步骤架构设计、跨文件工程与研究分析。
+    enabled: true
+    priority: 15
+    capabilities:
+      - planning
+      - architecture
+      - research
+      - coding
+      - automation
+      - orchestration
+    keywords:
+      - 反重力
+      - antigravity
+      - agy
+      - 架构
+      - 规划
+      - 方案
+      - 设计
+      - 调研
+      - 分析
+      - architecture
+      - plan
+      - design
+      - research
+      - workflow
+      - 系统设计
+    transports:
+      - kind: acp
+        priority: 10
+        command: agy
+        fallback_commands: ["agy.cmd", "agy.exe", "antigravity"]
+        args: ["acp"]
+        version_args: ["--version"]
+        timeout_seconds: 240
+      - kind: antigravity_http
+        priority: 20
+        timeout_seconds: 240
+        extra:
+          default_model: flash
+          poll_interval_seconds: 2.0
+      - kind: cli
+        priority: 30
+        command: agy
+        fallback_commands: ["agy.cmd", "agy.exe"]
+        prompt_mode: arg
+        version_args: ["--version"]
+        help_args: ["--help"]
+        timeout_seconds: 240
+
+  - id: doubao
+    name: 豆包 (Doubao)
+    aliases: ["豆包", "doubao", "火山", "ark", "字节"]
+    description: 字节跳动豆包智能体，擅长中文写作、方案润色、翻译、创意文案、日常问答与快速信息整理。
+    enabled: true
+    priority: 20
+    capabilities:
+      - chinese_writing
+      - copywriting
+      - translation
+      - summary
+      - brainstorm
+      - qa
+    keywords:
+      - 豆包
+      - doubao
+      - 文案
+      - 写作
+      - 润色
+      - 翻译
+      - 总结
+      - 摘要
+      - 报告
+      - 邮件
+      - 创意
+      - 标题
+      - 公众号
+      - 小红书
+      - ppt
+      - 中文
+      - 周报
+    transports:
+      - kind: openai_api
+        priority: 10
+        base_url: https://ark.cn-beijing.volces.com/api/v3
+        api_key_env: ARK_API_KEY
+        model: doubao-1-5-pro-32k-250115
+        model_env: DOUBAO_MODEL
+        timeout_seconds: 120
+      - kind: desktop_uia
+        priority: 20
+        app_name: Doubao
+        window_title_pattern: ".*(豆包|Doubao).*"
+        exe_paths:
+          - "%LOCALAPPDATA%\\Doubao\\Application\\Doubao.exe"
+          - "%LOCALAPPDATA%\\Programs\\Doubao\\Doubao.exe"
+          - "%ProgramFiles%\\Doubao\\Doubao.exe"
+        web_url: "https://www.doubao.com/chat/"
+        timeout_seconds: 90
+
+  - id: opencode
+    name: OpenCode
+    aliases: ["opencode", "oc"]
+    description: 开源终端编程 Agent（OpenCode），支持多模型切换与快速代码问答/修改。
+    enabled: true
+    priority: 30
+    capabilities:
+      - coding
+      - debugging
+      - explanation
+      - terminal
+    keywords:
+      - opencode
+      - 开源
+      - 解释代码
+      - 快速修改
+      - 脚本
+    transports:
+      - kind: cli
+        priority: 10
+        command: opencode
+        fallback_commands: ["opencode.cmd", "opencode.exe"]
+        subcommand: run
+        prompt_mode: arg
+        version_args: ["--version"]
+        help_args: ["run", "--help"]
+        optional_flags:
+          "--format": ["--format", "default"]
+        timeout_seconds: 180
+
+  - id: claude
+    name: Claude Code
+    aliases: ["claude", "claude-code", "cc"]
+    description: Anthropic Claude Code 本地开发 Agent（安装 claude CLI 后自动激活）。
+    enabled: true
+    priority: 35
+    capabilities:
+      - coding
+      - architecture
+      - code_review
+      - writing
+    keywords:
+      - claude
+      - anthropic
+      - 审查
+      - 重构
+    transports:
+      - kind: cli
+        priority: 10
+        command: claude
+        fallback_commands: ["claude.cmd", "claude.exe"]
+        prompt_mode: flag
+        prompt_flag: "-p"
+        version_args: ["--version"]
+        help_args: ["--help"]
+        optional_flags:
+          "--output-format": ["--output-format", "text"]
+        timeout_seconds: 240
+
+  - id: gemini
+    name: Gemini CLI
+    aliases: ["gemini", "gemini-cli"]
+    description: Google Gemini CLI 终端智能体（安装 gemini CLI 后自动激活）。
+    enabled: true
+    priority: 40
+    capabilities:
+      - research
+      - coding
+      - summary
+      - multimodal
+    keywords:
+      - gemini
+      - google
+      - 搜索
+      - 资料
+    transports:
+      - kind: cli
+        priority: 10
+        command: gemini
+        fallback_commands: ["gemini.cmd", "gemini.exe"]
+        prompt_mode: flag
+        prompt_flag: "-p"
+        version_args: ["--version"]
+        help_args: ["--help"]
+        timeout_seconds: 180
+
+  - id: deepseek
+    name: DeepSeek API
+    aliases: ["deepseek", "ds", "深度求索"]
+    description: DeepSeek 云端推理与编程模型（配置 DEEPSEEK_API_KEY 后自动激活）。
+    enabled: true
+    priority: 45
+    capabilities:
+      - reasoning
+      - math
+      - coding
+      - chinese_writing
+    keywords:
+      - deepseek
+      - 推理
+      - 数学
+      - 算法
+      - 证明
+    transports:
+      - kind: openai_api
+        priority: 10
+        base_url: https://api.deepseek.com/v1
+        api_key_env: DEEPSEEK_API_KEY
+        model: deepseek-chat
+        timeout_seconds: 120
+
+  - id: ollama
+    name: Local Ollama
+    aliases: ["ollama", "本地模型"]
+    description: 本地运行的 Ollama 开源大模型（离线隐私、零费用）。
+    enabled: true
+    priority: 60
+    capabilities:
+      - offline
+      - privacy
+      - qa
+      - summary
+    keywords:
+      - ollama
+      - 离线
+      - 本地模型
+      - 隐私
+    transports:
+      - kind: openai_api
+        priority: 10
+        base_url: http://127.0.0.1:11434/v1
+        api_key_env: OLLAMA_API_KEY
+        model: qwen2.5:latest
+        timeout_seconds: 120
+        extra:
+          require_api_key: false

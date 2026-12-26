@@ -1,0 +1,313 @@
+"""Comprehensive automated test suite for Omni Agent Hub."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from fastapi.testclient import TestClient
+
+from omni_agent_hub.adapters import AdapterError, AdapterExecutor, BaseAdapter
+from omni_agent_hub.adapters.cli_adapter import CLIAdapter
+from omni_agent_hub.config import AgentRegistry
+from omni_agent_hub.doctor import Doctor
+from omni_agent_hub.models import (
+    AgentHealth,
+    AgentRunResult,
+    AgentSpec,
+    ExecutionMode,
+    HealthStatus,
+    TaskRequest,
+    TransportConfig,
+    TransportKind,
+    TransportProbe,
+)
+from omni_agent_hub.orchestrator import Orchestrator
+from omni_agent_hub.router import TaskRouter
+from omni_agent_hub.server import create_app
+from omni_agent_hub.storage import TaskStore
+
+
+class FakeFailingAdapter(BaseAdapter):
+    kind = TransportKind.ACP
+
+    async def probe(self, spec: AgentSpec, transport: TransportConfig) -> TransportProbe:
+        return TransportProbe(kind=self.kind, available=False, message="primary unavailable")
+
+    async def invoke(
+        self,
+        spec: AgentSpec,
+        transport: TransportConfig,
+        prompt: str,
+        cwd: Optional[str] = None,
+        timeout: Optional[int] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        raise AdapterError("simulated primary transport failure after agent update")
+
+
+class FakeWorkingAdapter(BaseAdapter):
+    kind = TransportKind.CLI
+
+    async def probe(self, spec: AgentSpec, transport: TransportConfig) -> TransportProbe:
+        return TransportProbe(
+            kind=self.kind,
+            available=True,
+            version="2.0.0-test",
+            resolved_target="fake-cli",
+            detected_flags=["--safe-flag"],
+            message="ok",
+        )
+
+    async def invoke(
+        self,
+        spec: AgentSpec,
+        transport: TransportConfig,
+        prompt: str,
+        cwd: Optional[str] = None,
+        timeout: Optional[int] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        return f"[{spec.id}] handled: {prompt}", {"mock": True}
+
+
+class FakeExecutor(AdapterExecutor):
+    """Deterministic executor for orchestrator/router/API tests."""
+
+    def __init__(self, fail_agents: Optional[set[str]] = None) -> None:
+        super().__init__()
+        self.fail_agents = fail_agents or set()
+        self.calls: List[Tuple[str, str]] = []
+
+    async def probe_agent(self, spec: AgentSpec) -> AgentHealth:
+        if spec.id in self.fail_agents:
+            return AgentHealth(
+                agent_id=spec.id,
+                agent_name=spec.name,
+                status=HealthStatus.DEGRADED,
+                active_transport=TransportKind.CLI,
+                version="test-1.0",
+            )
+        return AgentHealth(
+            agent_id=spec.id,
+            agent_name=spec.name,
+            status=HealthStatus.READY,
+            active_transport=TransportKind.CLI,
+            version="test-1.0",
+        )
+
+    async def run_agent(
+        self,
+        spec: AgentSpec,
+        prompt: str,
+        cwd: Optional[str] = None,
+        timeout: Optional[int] = None,
+        subtask_id: Optional[str] = None,
+    ) -> AgentRunResult:
+        self.calls.append((spec.id, prompt))
+        if spec.id in self.fail_agents:
+            return AgentRunResult(
+                agent_id=spec.id,
+                agent_name=spec.name,
+                subtask_id=subtask_id,
+                transport_used=TransportKind.CLI,
+                success=False,
+                error=f"{spec.id} simulated runtime failure",
+                duration_ms=5,
+            )
+        return AgentRunResult(
+            agent_id=spec.id,
+            agent_name=spec.name,
+            subtask_id=subtask_id,
+            transport_used=TransportKind.CLI,
+            success=True,
+            output=f"[{spec.id}] response to: {prompt}",
+            duration_ms=10,
+        )
+
+
+class OmniAgentHubTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmpdir.name)
+        self.registry = AgentRegistry(user_path=self.tmp_path / "user_agents.yaml")
+        self.store = TaskStore(db_path=self.tmp_path / "history.db")
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def test_registry_builtin_and_aliases(self) -> None:
+        self.assertIsNotNone(self.registry.get("codex"))
+        self.assertIsNotNone(self.registry.get("反重力"))
+        self.assertEqual(self.registry.get("反重力").id, "antigravity")
+        self.assertEqual(self.registry.get("豆包").id, "doubao")
+        self.assertEqual(self.registry.get("opencode").id, "opencode")
+
+    def test_registry_upsert_and_delete_custom_agent(self) -> None:
+        custom = AgentSpec(
+            id="kimi",
+            name="Kimi AI",
+            aliases=["月之暗面", "kimi"],
+            description="Long context Chinese AI",
+            capabilities=["chinese_writing", "summary"],
+            keywords=["kimi", "长文本"],
+            transports=[
+                TransportConfig(
+                    kind=TransportKind.OPENAI_API,
+                    base_url="https://api.moonshot.cn/v1",
+                    api_key_env="KIMI_API_KEY",
+                    model="moonshot-v1-8k",
+                )
+            ],
+        )
+        self.registry.upsert_user_agent(custom)
+        reloaded = AgentRegistry(user_path=self.tmp_path / "user_agents.yaml")
+        self.assertIsNotNone(reloaded.get("月之暗面"))
+        self.assertTrue(reloaded.delete_user_agent("kimi"))
+        self.assertIsNone(reloaded.get("kimi"))
+
+    def test_adapter_transport_fallback_chain(self) -> None:
+        executor = AdapterExecutor()
+        executor.register(FakeFailingAdapter())
+        executor.register(FakeWorkingAdapter())
+
+        spec = AgentSpec(
+            id="resilient-agent",
+            name="Resilient Agent",
+            transports=[
+                TransportConfig(kind=TransportKind.ACP, priority=10, command="fake-acp"),
+                TransportConfig(kind=TransportKind.CLI, priority=20, command="fake-cli"),
+            ],
+        )
+        health = asyncio.run(executor.probe_agent(spec))
+        self.assertEqual(health.status, HealthStatus.DEGRADED)
+        self.assertEqual(health.active_transport, TransportKind.CLI)
+
+        run_result = asyncio.run(executor.run_agent(spec, "hello update resilience"))
+        self.assertTrue(run_result.success)
+        self.assertEqual(run_result.transport_used, TransportKind.CLI)
+        self.assertIn("handled: hello update resilience", run_result.output)
+        self.assertEqual(len(run_result.fallback_attempts), 1)
+
+    def test_cli_adapter_help_flag_self_adaptation(self) -> None:
+        adapter = CLIAdapter()
+        transport = TransportConfig(
+            kind=TransportKind.CLI,
+            command=sys.executable,
+            args=["-c", "import sys; print('OK:', sys.argv[1:])"],
+            prompt_mode="arg",
+            optional_flags={
+                "--nonexistent-legacy-flag": ["--nonexistent-legacy-flag"],
+            },
+        )
+        # Python --help does not contain --nonexistent-legacy-flag, so it must NOT be injected!
+        spec = AgentSpec(id="py-echo", name="Py Echo", transports=[transport])
+        output, meta = asyncio.run(adapter.invoke(spec, transport, "hello"))
+        self.assertIn("OK:", output)
+        self.assertNotIn("--nonexistent-legacy-flag", output)
+
+    def test_router_mentions_and_heuristic_routing(self) -> None:
+        router = TaskRouter(self.registry, use_llm=False)
+        health_map = {
+            a.id: AgentHealth(agent_id=a.id, agent_name=a.name, status=HealthStatus.READY)
+            for a in self.registry.list_agents()
+        }
+
+        # Chinese @mention targeting
+        decision = router.route(
+            TaskRequest(prompt="@豆包 帮我写一篇产品发布公众号文案"), health_map
+        )
+        self.assertEqual(decision.selected_agents, ["doubao"])
+        self.assertEqual(decision.router_type, "mention")
+
+        # Domain auto-routing (coding -> codex)
+        decision_code = router.route(
+            TaskRequest(prompt="帮我重构这段 Python 代码并修复 bug"), health_map
+        )
+        self.assertIn("codex", decision_code.selected_agents)
+
+        # Sequential multi-step decomposition
+        decision_multi = router.route(
+            TaskRequest(prompt="先让豆包写一份中文需求文案，再让codex实现Python代码"),
+            health_map,
+        )
+        self.assertGreaterEqual(len(decision_multi.subtasks), 2)
+        self.assertTrue(any(st.depends_on for st in decision_multi.subtasks))
+
+    def test_orchestrator_pipeline_and_fallback(self) -> None:
+        # Pipeline execution passes upstream output downstream
+        executor = FakeExecutor()
+        orchestrator = Orchestrator(self.registry, executor, self.store)
+        res = asyncio.run(
+            orchestrator.dispatch(
+                TaskRequest(
+                    prompt="设计并实现一个缓存模块",
+                    mode=ExecutionMode.PIPELINE,
+                    target_agents=["antigravity", "codex"],
+                )
+            )
+        )
+        self.assertTrue(res.success)
+        self.assertEqual(len(res.results), 2)
+        self.assertEqual(res.results[0].agent_id, "antigravity")
+        self.assertEqual(res.results[1].agent_id, "codex")
+        # Second call should include output from first agent
+        self.assertIn("[antigravity] response to:", executor.calls[1][1])
+
+        # Verify SQLite persistence
+        loaded = self.store.get_dispatch(res.task_id)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.task_id, res.task_id)
+
+        # Agent-level fallback re-routing when primary agent fails
+        failing_exec = FakeExecutor(fail_agents={"codex"})
+        orch_fallback = Orchestrator(self.registry, failing_exec, self.store)
+        res_fb = asyncio.run(
+            orch_fallback.dispatch(
+                TaskRequest(
+                    prompt="@codex 修复登录接口报错",
+                    allow_fallback=True,
+                )
+            )
+        )
+        self.assertTrue(res_fb.success)
+        self.assertNotEqual(res_fb.results[0].agent_id, "codex")
+        self.assertTrue(res_fb.results[0].fallback_attempts)
+
+    def test_fastapi_server_endpoints(self) -> None:
+        executor = FakeExecutor()
+        app = create_app(registry=self.registry, executor=executor, store=self.store)
+        client = TestClient(app)
+
+        r_root = client.get("/")
+        self.assertEqual(r_root.status_code, 200)
+        self.assertIn("Omni Agent Hub", r_root.text)
+
+        r_health = client.get("/api/health")
+        self.assertEqual(r_health.status_code, 200)
+        self.assertEqual(r_health.json()["status"], "ok")
+
+        r_doctor = client.post("/api/doctor")
+        self.assertEqual(r_doctor.status_code, 200)
+        self.assertGreater(r_doctor.json()["summary"]["total"], 0)
+
+        r_dispatch = client.post(
+            "/api/dispatch",
+            json={"prompt": "@codex @豆包 对比一下两种方案", "mode": "broadcast"},
+        )
+        self.assertEqual(r_dispatch.status_code, 200)
+        payload = r_dispatch.json()
+        self.assertTrue(payload["success"])
+        self.assertEqual(len(payload["results"]), 2)
+
+        r_hist = client.get("/api/history")
+        self.assertEqual(r_hist.status_code, 200)
+        self.assertGreaterEqual(len(r_hist.json()), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
